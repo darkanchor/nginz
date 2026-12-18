@@ -302,7 +302,7 @@ The inspect (`GET`) response exposes:
 `GET /internal/worker-events?channel=events&type=reload&since=41&limit=2`
 returns the first two retained reload events after generation 41 in that
 channel. The type match is exact and case-sensitive. Filtering precedes
-the limit. An invalid unsigned `since` value returns 400.
+the limit. An invalid `since` value behaves like an omitted cursor.
 
 `history_gap` is true when at least one generation after the supplied
 cursor has already been overwritten. The check covers the whole zone,

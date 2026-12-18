@@ -32,7 +32,7 @@ Content handler and filter module for outputting text, variables, and request bo
 | `echoz_location_async` | `<location>` | location | Background header-only subrequest (fire-and-forget) |
 | `echoz_before_body` | `<string>` | location | Prepend to response body (filter) |
 | `echoz_after_body` | `<string>` | location | Append to response body (filter) |
-| `echoz_status` | `<code>` | location | Set response status code |
+| `echoz_status` | `<code> <reason>` | location | Set response status code and reason |
 | `echoz_header` | `<name> <value>` | location | Add response header |
 
 ### Usage
@@ -151,7 +151,7 @@ The module provides two nginx modules in one:
 
 - [x] Audit date: 2026-04-10
 - [x] Bun integration coverage exists at `tests/echoz/`.
-- [x] Gap recorded: README documents `echoz_status <code>`, but the current command surface and passing coverage use `echoz_status <code> <reason>`.
+- [x] `echoz_status` takes a code and a reason as covered by the integration suite.
 - [x] Gap recorded: Bun guardrails for `echoz_flush`, `echoz_status`, `echoz_header`, and body-filter wrapping were added in this audit pass because those observable behaviors were implemented but previously unasserted.
 - [x] Gap closed: README now documents true background semantics for `echoz_location_async` and bodyless `header_only` subrequest behavior for `echozn`.
 

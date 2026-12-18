@@ -4,16 +4,16 @@ Simple Redis client using RESP protocol with non-blocking upstream I/O.
 
 ### Status
 
-**Implemented** - GET, SET, DEL, INCR, DECR, EXPIRE, MGET, EXISTS, TTL, PING, STRLEN, HGET, HSET, HDEL commands
+**Implemented** - GET, SET, DEL, INCR, DECR, EXPIRE, MGET, EXISTS, TTL, PING, STRLEN, HGET, HSET, HDEL and CACHE commands
 
 ### Features
 
-- **14 Commands**: GET, SET, DEL, INCR, DECR, EXPIRE, MGET, EXISTS, TTL, PING, STRLEN, HGET, HSET, HDEL
+- **15 Commands**: GET, SET, DEL, INCR, DECR, EXPIRE, MGET, EXISTS, TTL, PING, STRLEN, HGET, HSET, HDEL, CACHE
 - **Non-blocking I/O**: Uses nginx upstream module for async operations
 - **URI-based Keys**: Use request URI path as Redis key
 - **Static Keys**: Configure fixed key via directive
 - **JSON Responses**: Returns values as JSON objects
-- **Connection Reuse**: Supports keepalive connections to Redis
+- **ACL authentication**: sends the data command only after AUTH succeeds.
 
 ### Directives
 
@@ -28,6 +28,12 @@ Enable Redis passthrough and specify the Redis server address.
 redis_pass 127.0.0.1:6379;
 redis_pass redis.local:6380;
 ```
+
+#### `redis_username` and `redis_password`
+
+Set both in the same location or inherit them together. The module sends
+`AUTH username password` and waits for `+OK` before sending the command.
+A missing partner fails configuration. Both default to unset.
 
 #### `redis_key_variable`
 
@@ -328,8 +334,7 @@ These variables expose per-request Redis state to `nginz-njs` scripted modules w
 
 ### Limitations
 
-- **No Authentication**: Redis AUTH not supported
-- **No Pipelining**: Single command per connection
+- Each connection sends at most one data command after optional ACL authentication.
 - **MGET Max Keys**: Limited to 16 keys per request
 
 ### Testing
@@ -352,7 +357,6 @@ bun test tests/redis/redis.container.test.js
 
 ### Future Enhancements
 
-- **Authentication**: Redis AUTH and ACL support
 - **Cluster Support**: Redis Cluster mode routing
 
 ### References

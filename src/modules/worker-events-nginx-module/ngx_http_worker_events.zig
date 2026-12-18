@@ -538,8 +538,13 @@ fn handle_inspect(r: [*c]ngx_http_request_t) ngx_int_t {
                 type_filter.len = @intCast(value.len);
                 type_filter.data = @constCast(value.ptr);
             } else if (std.mem.eql(u8, key, "since")) {
-                since_generation = std.fmt.parseInt(u64, value, 10) catch
-                    return send_json_response(r, http.NGX_HTTP_BAD_REQUEST, ngx_string("{\"module\":\"worker_events\",\"status\":\"error\",\"error\":\"invalid since\"}"));
+                // Preserve the legacy unfiltered read for malformed cursors.
+                const cursor = std.fmt.parseInt(u64, value, 10) catch {
+                    since_generation = 0;
+                    has_since = false;
+                    continue;
+                };
+                since_generation = cursor;
                 has_since = true;
             } else if (std.mem.eql(u8, key, "limit")) {
                 limit_count = std.fmt.parseInt(ngx_uint_t, value, 10) catch 0;

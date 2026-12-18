@@ -367,7 +367,7 @@ http {
 
 - Native pattern-based detection may still have false positives for certain legitimate inputs
 - Limited to a small native subset of operators and actions; this is still far smaller than full ModSecurity syntax
-- Request body inspection limited to 8KB for performance
+- `waf_body_max_size` defaults to 8 KiB. Larger inspected requests receive 413. Set the limit explicitly for routes with larger bodies.
 - Temporary bans now keep shared-memory strike history, score-based banning, and escalating durations, but they are still a lightweight native reputation model rather than a full WAF reputation engine
 - `libinjection` improves SQLi/XSS coverage but does not make the module full ModSecurity or CRS compatible
 - `waf_rules_file` currently supports only a small native ModSecurity-like subset, not full ModSecurity or CRS compatibility

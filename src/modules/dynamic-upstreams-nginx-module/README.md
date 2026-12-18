@@ -385,7 +385,7 @@ Implemented in this slice:
 - **No-op refresh on unchanged source**: polling the same peer list does not churn generations or emit duplicate activation events.
 - **Health-aware activation**: both `PUT` and timer-driven refresh filter candidate peers through `ngz_healthcheck_is_peer_eligible()` before activation and keep the last good snapshot if every peer is currently ineligible.
 
-- **`consul` source mode**: worker-0 timer polls `GET /v1/health/service/<name>?passing=true` via a blocking HTTP/1.0 TCP connection, converts the response into a peer snapshot, and activates it with the same last-good semantics as the static source.  The consul address must be an IP literal (no DNS).  Connection and read timeouts are 5 seconds.
+- **`consul` source mode**: worker-0 timer polls `GET /v1/health/service/<name>?passing=true` using nonblocking nginx read/write events, converts the response into a peer snapshot, and activates it with the same last-good semantics as the static source.  The consul address must be an IP literal (no DNS).  Connection and read timeouts are 5 seconds.
 
 ---
 
@@ -403,21 +403,18 @@ All slab allocations for a new snapshot (Snapshot struct, peers struct, N × pee
 
 Fixed: request-path snapshot pinning no longer acquires the slab mutex. A short reader guard, atomic active-pointer load, and atomic snapshot refcount increment protect activation/reaping races; the slab mutex remains limited to activation and reclamation.
 
-### 3. Blocking consul HTTP in the event loop
+### 3. Consul refresh transport
 
-The consul timer refresh uses a blocking POSIX TCP socket (HTTP/1.0, 5-second timeout) in worker 0's event loop.  For typical Consul deployments on localhost this is a sub-millisecond operation.  If Consul is slow or unreachable, worker 0's event loop stalls for up to 5 seconds per refresh cycle, delaying timers for other modules.
-
-**Better**: implement async Consul polling via nginx's non-blocking event machinery (similar to the upstream health-check module).  Deferred to a future hardening pass.
+Worker 0 owns one event-driven HTTP refresh per entry. A timer tick during
+a refresh skips that entry. The [Consul tests](../../../tests/dynamic-upstreams/dynamic-upstreams.test.js)
+cover timer liveness, timeout, malformed replies, unchanged membership
+and a valid empty result. This adapter requires IP literals and does
+not inherit `consul_tls` from the separate read client.
 
 ## Next-Term Roadmap
 
-### Priority adjustments from milestone-2 conclusion
-
-- **Confirmed**: async Consul polling is still a real correctness and operability gap.
-- **Confirmed, but narrowed**: persistence is still needed for **cold restart/bootstrap**. Graceful config reload already reuses the shared zone store through `du_zone_init_cb(...)`; the remaining gap is restart-time restore when no inherited zone exists.
-- **Confirmed, but narrowed**: the request path should still stop touching `shpool->mutex`, but the refcount is already atomic today. The next step is removing the slab mutex from `du_get_active_peers`, not introducing atomics from scratch.
-- **Confirmed, but reordered**: graceful drain should land before generic PATCH semantics. Drain is the safer primitive for zero-downtime removal, and PATCH can then compile into the same whole-snapshot activation pipeline instead of inventing a separate in-place mutation path.
-- **Challenged**: “graceful drain” is not completely absent. Snapshot-level draining and deferred reclamation are already implemented. What is missing is **operator-visible per-peer drain state** that keeps old requests alive while excluding the peer from new selections.
+Phase 4 through phase 7 below record earlier implementation decisions.
+For priorities after the feature ledger see the [release review](../../../ROADMAP.md#module-readme-review).
 
 ### Phase 4 - Cold-start persistence and restore
 
@@ -455,25 +452,12 @@ Preserve the last good active snapshot across full nginx restart, not just confi
 
 ### Phase 5 - Async source adapter for Consul
 
-**Goal**
-
-Replace the worker-0 blocking Consul adapter with nginx-native non-blocking refresh machinery.
-
-**TODO**
-
-- [ ] Split the source refresh path into a common “fetch -> parse -> build_and_activate_snapshot” pipeline with source-specific transport adapters.
-- [ ] Replace `consul_http_get(...)` with an nginx event-driven client connection owned by worker 0, using explicit connect, write, read, timeout, and finalize states.
-- [ ] Allow at most one in-flight refresh per location entry; skip overlapping timer ticks instead of running concurrent refreshes.
-- [ ] Keep current last-good semantics: transport errors, timeout, invalid status, and invalid JSON update shared error state but never clear the active generation.
-- [ ] Preserve “empty healthy result is valid state” semantics for Consul while still distinguishing transport failure from an empty result.
-- [ ] Keep the IP-literal-only requirement for the first async version; DNS-based resolution is a separate roadmap item.
-
-**Verification scope**
-
-- Extend the Consul mock tests to cover success, timeout, connect failure, malformed JSON, and empty healthy result.
-- Add a timer-liveness regression test proving another worker-0 timer continues to fire while Consul is slow.
-- Add a no-op refresh regression test so identical Consul membership does not churn generations or emit duplicate `snapshot_activated` events.
-- Add multi-worker coverage proving only worker 0 owns the async refresh state machine while all workers observe the same activated generation.
+- [x] Worker 0 drives connect, send, receive, timeout and cleanup through
+  nginx events with at most one request in flight per refresh entry.
+- [x] Transport and parse errors preserve the last good snapshot. An empty
+  healthy result is valid. Only IP literals and ports are supported.
+- [ ] Add a two-worker request-count assertion for sole refresh ownership
+  across a reload.
 
 ### Phase 6 - Lockless request-time snapshot pinning
 

@@ -27,7 +27,8 @@ The ranking favors gaps that prevent common tasks, then changes that solve
 them with a small, testable addition. A narrowly focused module that already
 does its job can stay small. The review used command tables, handlers,
 module READMEs and existing test cases. S0 and F01–F12 are complete as of 2026-12-18.
-The broader engineering audit and deferred tracks remain separate.
+Implementation commit `f3ca5d3` covers S0 and F01–F12. The
+[release review](#module-readme-review) sets the next priorities.
 
 ### Managed upstream release blocker
 
@@ -91,8 +92,8 @@ The broader engineering audit and deferred tracks remain separate.
   exercise 429, excluded 5xx responses, unchanged 5xx defaults and one
   half-open probe across workers.
 - [x] **F07 · [Rate limiting](src/modules/ratelimit-nginx-module)**
-  compares exact key and scope bytes even on hash collisions and separates
-  budgets by window. [Tests](tests/ratelimit) cover 1 s through 24 h,
+  compares full keys and scopes up to 256 bytes and uses separate SHA-256
+  digests for longer values. Equal index hashes do not merge budgets. [Tests](tests/ratelimit) cover 1 s through 24 h,
   Retry-After, rollover, capacity, key bounds and graceful reload.
 - [x] **F08 · [Cache tags](src/modules/cache-tags-nginx-module) and
   [purge](src/modules/cache-purge-nginx-module)** share optional tag expiry
@@ -152,6 +153,119 @@ lands. Run `zig build test` and the relevant Bun suites. For shared state,
 apply the [shared-memory checks](#shared-memory-proof-obligations). Update the
 module README, website reference and example together. Verify examples with
 `nginz -t` and check for nginx's explicit success message.
+
+## Module README review
+
+Reviewed all 26 module READMEs on 2026-12-18 against the exported directives,
+handlers and regression suites. This queue supersedes the historical TODO
+lists below. Prioritize incorrect results and worker availability, then
+missing regression coverage, then measured performance and opt-in features.
+A confirmed regression in any module takes precedence over the queue.
+
+### Compatibility and test requirements
+
+- Keep existing configuration syntax, defaults, valid inputs, status codes,
+  response fields, identifiers and persisted formats working. Make new
+  behavior opt-in when it changes an existing contract.
+- Every feature needs automated tests for its new behavior and regression
+  tests for the old path with the feature disabled. Preserve existing
+  assertions. Include invalid inputs, inheritance and boundary values where
+  applicable. A bug fix needs a reproducer and a note on the old behavior.
+- For shared state, exercise at least two workers, capacity and graceful
+  reload. For mutations, verify the side effect count at the backend.
+  Run the [closing checks](#closing-an-entry) before checking off work.
+
+### Priority 1 · Worker availability and correctness
+
+1. [ ] **[Health checks](src/modules/healthcheck-nginx-module/README.md)**.
+   HTTPS probes currently establish TLS without verifying the peer.
+   DNS, connect and reads can block a worker. Add verified peer identity,
+   private trust and event-driven I/O with a total deadline. Test a private
+   CA, wrong host, untrusted cert, slow DNS and a stalled response while an
+   unrelated request completes. Preserve service-only readiness and the
+   unprobed peer default. Document the migration for any TLS bug fix.
+2. [ ] **[OIDC](src/modules/oidc-nginx-module/README.md)**. Move blocking
+   discovery and JWKS refresh off the request path. Retain the 1 MiB
+   metadata limit and fail-closed unknown `kid` behavior. Test stalled
+   refresh, cancellation, TLS negatives and concurrent unknown-key requests.
+   The ACME private-CA tests do not exercise this client.
+3. [ ] **[Dynamic upstreams](src/modules/dynamic-upstreams-nginx-module/README.md)
+   and [upstream balancer](src/modules/upstream-balancer-nginx-module/README.md)**.
+   Extend the replacement/reload proof with simultaneous PATCH, drain,
+   retries and client aborts. Assert generation pins drain to zero, no
+   writes strand old peers and undrain still respects health and slow start.
+   Verify one refresh owner after reload. Measure PUT lock time before
+   changing snapshot allocation.
+4. [ ] **[ACME](src/modules/acme-nginx-module/README.md)**. Cover delayed
+   response bodies, disconnects, lost workers, exhausted claims and
+   account-key creation for two domains. Test explicit renewal from a
+   completed session with Pebble before offering renewal scheduling.
+   Retain one order for overlapping callers and an external scheduler.
+
+### Priority 2 · Integration and load coverage
+
+5. [ ] **[njs](src/modules/njs-nginx-module/README.md),
+   [pgrest](src/modules/pgrest-nginx-module/README.md) and
+   [Redis](src/modules/redis-nginx-module/README.md)**. Recheck sequential
+   queries against the mock and real database with delayed responses, a
+   spilled body and client cancellation. Assert rollback or one commit
+   and one Redis mutation. Keep the [pgrest plan](src/modules/pgrest-nginx-module/ROADMAP.md)
+   for SQL parity. Defer Redis Cluster until routing and retry semantics
+   preserve non-idempotent operations.
+6. [ ] **[Consul](src/modules/consul-nginx-module/README.md)**. Extend
+   verified HTTPS to the separate membership adapter. Confirm timeout,
+   malformed and failed TLS responses retain the last good generation.
+   Keep a valid empty catalog distinct. Evaluate opt-in TTL caching after
+   those tests. Preserve the default of one read per lookup.
+7. [ ] **[nftset](src/modules/nftset-nginx-module/README.md) and
+   [WAF](src/modules/waf-nginx-module/README.md)**. Measure worker latency
+   on Netlink timeouts and high-contention reputation lookups. Test
+   native IPv6 on supported kernels, cache invalidation and conflicting
+   policies at capacity. Preserve explicit fail-open and fail-closed modes.
+8. [ ] **[Worker events](src/modules/worker-events-nginx-module/README.md),
+   [cache tags](src/modules/cache-tags-nginx-module/README.md) and
+   [cache purge](src/modules/cache-purge-nginx-module/README.md)**. Mix
+   native publishers, expiry and purge under load through ring wrap and
+   reload. Reconcile published, overwritten and failed events. Preserve
+   exact/prefix semantics and the explicit metadata-only response.
+9. [ ] **[JWT](src/modules/jwt-nginx-module/README.md) and
+   [WeChat Pay](src/modules/wechatpay-nginx-module/README.md)**. Recheck
+   key rollover during requests, algorithm/key mismatch and provider
+   retries under load. Keep token verification, payment replay protection
+   and message-push redelivery contracts distinct.
+
+### Priority 3 · Opt-in extensions and maintenance
+
+10. [ ] **[Circuit breaker](src/modules/circuit-breaker-nginx-module/README.md),
+    [canary](src/modules/canary-nginx-module/README.md),
+    [rate limiting](src/modules/ratelimit-nginx-module/README.md) and
+    [Prometheus](src/modules/prometheus-nginx-module/README.md)**. Prefer
+    bounded outcome and saturation counters before adding routing modes.
+    Reconcile with log counts and test overhead, label limits, reload,
+    stable cohorts and one-second defaults.
+11. [ ] **[GraphQL](src/modules/graphql-nginx-module/README.md),
+    [JSON Schema](src/modules/jsonschema-nginx-module/README.md) and
+    [transform](src/modules/transform-nginx-module/README.md)**. Assess
+    weighted fields, further schema keywords and streaming separately.
+    Require a failing use case and bounded CPU/memory tests. Recheck
+    selected operations, open objects and legacy single-path extraction.
+12. [ ] **[Hello](src/modules/hello-nginx-module/README.md),
+    [echoz](src/modules/echoz-nginx-module/README.md) and
+    [request ID](src/modules/requestid-nginx-module/README.md)**. Tighten
+    example content metadata and add GET/HEAD parity checks. Keep echo
+    status and filter coverage, valid incoming IDs and UUID fallback.
+
+### Earlier notes resolved during review
+
+- Dynamic upstreams already have nonblocking Consul refresh, journal
+  restore, drain and PATCH. The read client and refresh adapter have
+  independent transports. Redis ACL AUTH, request-ID validation and
+  transform projections already exist.
+- The previous njs duplicate-effect report has a passing soak. Retain its
+  regression coverage. The worker-events type filter also predates F12.
+- The README for ACME listed two unimplemented settings. Use `acme_server`
+  for staging and monitor expiry externally. `echoz_status` takes both a
+  status and a reason. The WAF 8 KiB body bound is configurable.
 
 ## Original platform plan
 
@@ -596,7 +710,7 @@ This ordering is deliberate: **robustness first, performance second, feature gap
 | `prometheus` | S2 contention fixed | reload-safe shared zone; mutex-free atomic log-path counters with documented snapshot semantics |
 | `circuit-breaker` | S0/S1 core fixed | saturation fails closed without aliasing; single-probe recovery/reload proof; admission and store-pressure telemetry |
 | `cache-tags` | S1 capacity/reload fixed | bounded rejection counters, full-table listing, and saturated-store graceful-reload proof |
-| `ratelimit` | S1 capacity/reload fixed | live windows never evicted; saturation/reclaim counters and two-worker reload proof; exact collision identity completed in F07 |
+| `ratelimit` | S1 capacity/reload fixed | live windows never evicted; saturation/reclaim counters and two-worker reload proof; collision handling completed in F07 |
 | `graphql` | S1 heuristic fixed | bounded body/temp-file policy plus bounded fragment expansion and field budgets in F04 |
 | `jsonschema` | S1 semantics fixed | unsupported vocabulary rejects config; bounded body/temp-file and exact JSON media policy added |
 | `echoz` | S0 fixed | lifetime-ordered null checks plus worker-survival regression |

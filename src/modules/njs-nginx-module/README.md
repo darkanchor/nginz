@@ -176,7 +176,7 @@ http {
   handler may fail with ECONNRESET (mock limitation). Cross-service sequences
   (e.g. PGrest → Redis SET) work fine.
 - **Redis key prefixes**: URI-based key derivation means different command locations
-  produce different Redis keys. Use `redis_key` directive for shared-key combos.
+  produce different Redis keys. Use `redis_key` for a literal or `redis_key_variable` for a shared variable.
 - **Subrequest body size**: Large request bodies through `r.subrequest()` may require
   `client_body_in_single_buffer on` on the target location.
 

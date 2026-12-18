@@ -51,19 +51,12 @@ Automatic SSL certificate provisioning and renewal using the ACME protocol (RFC 
 - Stop on `complete`. Investigate `error` and transport failures separately.
   The trigger does not run a background scheduler.
 
-#### Renewal Strategy
+#### Scheduling
 
-Run an external job that repeats the trigger until completion. One call advances a single step.
-
-```bash
-# Cron job (recommended)
-0 0 * * * curl -s http://localhost/.well-known/acme-trigger
-
-# Or systemd timer
-# /etc/systemd/system/acme-renewal.timer
-```
-
-This approach is simpler, more debuggable, and follows the same pattern as certbot.
+Call the trigger repeatedly for initial issuance. A completed session keeps
+returning `complete`. This module has no automatic renewal timer. Monitor
+certificate expiry independently and plan renewal before the current
+certificate expires.
 
 #### Current Design Notes
 
@@ -72,9 +65,11 @@ This approach is simpler, more debuggable, and follows the same pattern as certb
 - Live ACME progress is now stored in an nginx shared-memory zone keyed by domain, so later trigger requests can land on different workers and still resume the same step-driven flow.
 - Persistent storage is part of the working design: the module loads or creates `account.key`, then writes `certs/<domain>/fullchain.pem` and `certs/<domain>/privkey.pem` when issuance completes.
 - Domain private keys are now persisted as soon as finalization needs them, which lets finalize/certificate steps survive cross-worker requests without relying on worker globals.
-- Renewal is intentionally **external-trigger driven**, not timer driven inside nginx. Repeated trigger calls resume or advance the shared per-domain ACME session state.
+- The external scheduler can resume an unfinished session from another worker.
 
-### Implementation Plan
+### Historical design sketches
+
+The sketches below describe planned work. The exported directive table and trigger behavior above describe the current release.
 
 #### Phase 1: HTTP-01 Challenge + Basic ACME Client
 
@@ -236,10 +231,9 @@ const acme_challenge = extern struct {
 | `acme` | `on\|off` | `off` | http | Enable ACME certificate management |
 | `acme_server` | `<url>` | Let's Encrypt prod | http | ACME directory URL |
 | `acme_trusted_certificate` | `<file>` | system trust only | http | Additional CA bundle for private ACME authorities such as Pebble |
-| `acme_staging` | `on\|off` | `off` | http | Use Let's Encrypt staging |
+| `acme_allow_insecure_http` | `on\|off` | `off` | http | Permit HTTP for isolated local test authorities |
 | `acme_email` | `<email>` | - | http | Account contact email |
 | `acme_storage` | `<path>` | `/etc/nginx/acme` | http | Storage directory |
-| `acme_renew_before` | `<days>` | `30` | http | Days before expiry to renew |
 | `acme_domain` | `<domain>` | - | server | Domain for this server block |
 
 #### JWS (JSON Web Signature) Format
@@ -409,7 +403,7 @@ http {
     acme on;
     acme_email admin@example.com;
     acme_storage /etc/nginx/acme;
-    # acme_staging on;  # Uncomment for testing
+    # For staging, set acme_server to the staging directory URL.
 
     server {
         listen 80;
@@ -527,7 +521,7 @@ ACME_SERVER=https://localhost:14000/dir bun test tests/acme/
 - [x] Bun integration coverage exists at `tests/acme/`.
 - [x] Gap recorded: the trigger-driven end-to-end mock ACME flow is now exercised through certificate storage; `tests/acme/` verifies account key creation, live challenge serving, repeated trigger safety, and persisted `fullchain.pem`/`privkey.pem` output.
 - [x] Gap recorded: the previously skipped certificate-storage Bun case was enabled in this audit pass after isolating ACME's worker-global state with a fresh nginx/mock restart inside that test.
-- [x] Gap recorded: README documents `acme_staging` and `acme_renew_before`, but the current exported command table does not implement those directives; `acme_trusted_certificate` is implemented for explicit private-PKI trust.
+- [x] The directive table now uses `acme_server` to select a directory. `acme_staging` and `acme_renew_before` are not exported.
 - [x] No additional documentation gaps were identified in this audit pass.
 
 ### Engineering Audit Verdict (2026-07-12)

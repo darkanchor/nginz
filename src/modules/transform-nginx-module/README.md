@@ -161,7 +161,6 @@ Current implementation has these limitations:
 - **JSONPath Filters**: Support `$.items[?(@.active)]` syntax
 - **XML Support**: XML-to-JSON transformation
 - **Template Transform**: Jinja-style response templates
-- **Multiple Extractions**: Extract multiple paths into new structure
 
 ### References
 

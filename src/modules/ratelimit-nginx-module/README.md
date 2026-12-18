@@ -12,10 +12,11 @@ units per minute, plus any burst. Both spellings of the rate specify the
 budget per window. Boundaries align with Unix time. A 429 response includes
 `Retry-After` in whole seconds until the next reset or available slot.
 
-The 1,024 shared slots compare the exact scope, key source, key bytes and
-window. Existing budgets survive graceful reload. Keys over 256 bytes
-return 400. An oversized scope fails configuration. A full table denies
-new keys until an entry expires.
+The 1,024 shared slots compare the scope, key source, key and window.
+Keys and scopes up to 256 bytes are compared byte for byte. Longer values
+use a separate SHA-256 digest of the full input, so long keys with the same
+prefix keep separate budgets. Existing budgets survive graceful reload.
+A full table denies new keys until an entry expires.
 
 Each slot stores up to 256 bytes of scope and 256 bytes of key in a 2 MiB shared zone.
 

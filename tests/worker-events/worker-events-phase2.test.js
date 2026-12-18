@@ -261,7 +261,9 @@ describe("worker-events Phase 2 - overflow semantics", () => {
     for (const query of ["", "since=13", "since=14", "since=18446744073709551615"]) {
       expect((await inspect(query)).history_gap).toBe(false);
     }
-    expect((await fetchClose(TEST_URL + "/worker-events?since=-1")).status).toBe(400);
+    for (const query of ["since=-1", "since=bad", "since=", "since=18446744073709551616"]) {
+      expect(await inspect(query)).toEqual(await inspect(""));
+    }
   });
 
   test("filters before limiting and preserves a full escaped payload", async () => {

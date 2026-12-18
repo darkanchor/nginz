@@ -108,7 +108,7 @@ Generated IDs follow RFC 4122 UUID version 4:
 ### Future Enhancements
 
 - **Additional Formats**: UUID v7, ULID, Snowflake, custom formats
-- **Validation**: Validate incoming ID format to prevent log injection
+- **Optional stricter validation**: choose a format such as UUID. The current input check already rejects whitespace, control characters and IDs longer than 128 bytes.
 
 ### References
 

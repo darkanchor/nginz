@@ -235,6 +235,14 @@ describe("ratelimit module", () => {
     });
   });
 
+  test("long location scopes and keys survive reload without truncation", async () => {
+    const path = TEST_URL + "/" + "p".repeat(260) + "?k=" + "q".repeat(1024);
+    expect((await fetchClose(path + "1")).status).toBe(200);
+    await reloadNginz();
+    expect((await fetchClose(path + "1")).status).toBe(429);
+    expect((await fetchClose(path + "2")).status).toBe(200);
+  });
+
   test("independent windows survive reload and report time to the next boundary", async () => {
     // Start in an even second, away from the minute rollover.
     await Bun.sleep(2025 - Date.now() % 2000);
@@ -252,7 +260,12 @@ describe("ratelimit module", () => {
     const minute = await get("minute");
     expect(minute.status).toBe(429);
     expect(Number(minute.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
-    expect((await fetchClose(`${TEST_URL}/minute?k=${"k".repeat(257)}`)).status).toBe(400);
+    const prefix = "k".repeat(256);
+    for (const suffix of ["a", "b", ""]) {
+      const url = TEST_URL + "/minute?k=" + prefix + suffix;
+      expect((await fetchClose(url)).status).toBe(200);
+      expect((await fetchClose(url)).status).toBe(429);
+    }
   }, 12000);
 
   test("reports full-table rejection and preserves counters across two-worker reload", async () => {

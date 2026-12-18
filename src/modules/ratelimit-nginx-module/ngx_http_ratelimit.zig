@@ -56,6 +56,8 @@ const Identity = struct {
     scope: []const u8,
     key: []const u8,
     variable: bool,
+    key_digest: bool = false,
+    scope_digest: bool = false,
     window: u32,
 };
 
@@ -67,11 +69,14 @@ const RateLimitEntry = extern struct {
     scope_len: u16,
     key_len: u16,
     variable: bool,
+    key_digest: bool,
+    scope_digest: bool,
     scope: [MAX_SCOPE]u8,
     key: [MAX_KEY]u8,
 
     fn matches(entry: *const RateLimitEntry, id: Identity) bool {
         return entry.key_hash == id.hash and entry.window == id.window and entry.variable == id.variable and
+            entry.key_digest == id.key_digest and entry.scope_digest == id.scope_digest and
             std.mem.eql(u8, entry.scope[0..entry.scope_len], id.scope) and std.mem.eql(u8, entry.key[0..entry.key_len], id.key);
     }
 };
@@ -199,6 +204,8 @@ fn checkRateLimit(store: *ratelimit_store, id: Identity, now: i64, limit: u64, c
         } else if (!entry.matches(id)) store.reclaimed_entries += 1;
         entry.key_hash = id.hash;
         entry.variable = id.variable;
+        entry.key_digest = id.key_digest;
+        entry.scope_digest = id.scope_digest;
         entry.window = id.window;
         entry.scope_len = @intCast(id.scope.len);
         entry.key_len = @intCast(id.key.len);
@@ -246,7 +253,6 @@ fn initBucketScope(cf: [*c]ngx_conf_t, lccf: *ratelimit_loc_conf) [*c]u8 {
     const scope_buf = core.castPtr(u8, core.ngx_pnalloc(cf.*.pool, buf_len)) orelse return conf.NGX_CONF_ERROR;
     const scope_slice = core.slicify(u8, scope_buf, buf_len);
     const rendered = std.fmt.bufPrint(scope_slice, "{d}:{s}{s}", .{ server_name.len, server_name, location_name }) catch return conf.NGX_CONF_ERROR;
-    if (rendered.len > MAX_SCOPE) return @constCast("rate limit scope exceeds 256 bytes");
     lccf.*.bucket_scope = ngx_str_t{ .data = scope_buf, .len = rendered.len };
     return conf.NGX_CONF_OK;
 }
@@ -536,11 +542,21 @@ fn ngx_http_ratelimit_access_handler(r: [*c]ngx_http_request_t) callconv(.c) ngx
         return NGX_DECLINED;
     }
 
-    if (resolved.key.len > MAX_KEY) return http.NGX_HTTP_BAD_REQUEST;
+    // Preserve unbounded variable/configuration lengths without truncating
+    // a prefix or retaining request pointers. Separate the two domains so
+    // raw, binary keys cannot equal another client's digest.
+    const scope = ngx.string.make_slice(lccf.*.bucket_scope);
+    const key = ngx.string.make_slice(resolved.key);
+    var scope_digest: [32]u8 = undefined;
+    var key_digest: [32]u8 = undefined;
+    if (scope.len > MAX_SCOPE) scope_digest = ngx.ssl.sha256(scope) catch return http.NGX_HTTP_INTERNAL_SERVER_ERROR;
+    if (key.len > MAX_KEY) key_digest = ngx.ssl.sha256(key) catch return http.NGX_HTTP_INTERNAL_SERVER_ERROR;
     const id = Identity{
         .hash = bucket_hash,
-        .scope = ngx.string.make_slice(lccf.*.bucket_scope),
-        .key = ngx.string.make_slice(resolved.key),
+        .scope = if (scope.len > MAX_SCOPE) &scope_digest else scope,
+        .key = if (key.len > MAX_KEY) &key_digest else key,
+        .scope_digest = scope.len > MAX_SCOPE,
+        .key_digest = key.len > MAX_KEY,
         .variable = ngx.string.eql(resolved.source, source_variable),
         .window = lccf.*.window,
     };
@@ -814,6 +830,13 @@ test "exact identity disambiguates equal hashes, keys, scopes and window lengths
     try expectEqual(0, checkRateLimit(&store, id, 101, 1, 1));
     try expectEqual(0, checkRateLimit(&store, id, 102, 1, 1));
     try expectEqual(5, store.entry_count);
+    // Even when the bytes and index hash coincide, a raw client key
+    // cannot spend the budget for a digest of a longer key or scope.
+    id.key_digest = true;
+    try expectEqual(0, checkRateLimit(&store, id, 102, 1, 1));
+    id.scope_digest = true;
+    try expectEqual(0, checkRateLimit(&store, id, 102, 1, 1));
+    try expectEqual(7, store.entry_count);
 }
 
 test "full live table rejects a new key without evicting enforcement state" {
