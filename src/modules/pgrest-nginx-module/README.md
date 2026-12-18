@@ -692,7 +692,7 @@ Current boundary:
 - `count=exact` uses `COUNT(*)`
 - `count=planned` and `count=estimated` use PostgreSQL planner estimates via `EXPLAIN (FORMAT JSON)` on the filtered read shape
 - because this module does not yet expose a PostgREST-style row-threshold setting, `count=estimated` currently uses the same planner-estimate path as `count=planned` instead of a threshold-based hybrid strategy
-- range/count handling is currently implemented for top-level table reads and table-valued RPC reads, not for embedding (which remains future work)
+- range/count handling applies to top-level table and table-valued RPC reads. [Embedded relationships](#resource-embedding-and-relationships) support scoped limits and offsets, but do not have independent count metadata.
 
 ### INSERT (POST)
 
@@ -1359,11 +1359,33 @@ Error responses:
 
 ## Planned Features
 
-- **Broader binary response format** - widen application/octet-stream beyond the current single-row/single-column response contract
-- **Broader write semantics** - transaction preferences, default conflict-target inference without explicit schema metadata, and richer RPC-specific Prefer behavior
-- **Variadic functions** - Multiple parameter values for variadic functions
-- **Embedding and aggregate grammar** - relationship embedding, spread syntax, and aggregate/computed-field `select` semantics remain future work outside the current Batch 4 subset
- - **Advanced embed semantics** - `!inner`, spread syntax, null-based embed filtering, mutation-time embedding, and non-table relationship inference remain future work
+### PostgREST query and transaction parity
+
+**Tracked separately under [review entry 5](../../../ROADMAP.md#deferred-module-enhancements).**
+The completed subrequest tests cover delayed queries, spilled request bodies
+and cancellation. For SQL and HTTP behavior, use the [PostgREST 16.4
+compatibility audit](COMPATIBILITY.md#rollout-and-remaining-scope) together
+with the [module plan](ROADMAP.md). Variadic RPC arguments, `!inner` table
+embeds, grouped aggregates and explicit `on_conflict` upserts already work.
+
+Before changing behavior, reproduce a difference between pgrest and
+PostgREST 16.4 using the same request, schema, roles and starting rows.
+
+| Area | Question to resolve | Evidence to collect |
+|---|---|---|
+| Transaction preferences | When may a client request `Prefer: tx=rollback` or `tx=commit`? | Check response headers and returned rows, then read the database from a second connection. Verify the next pool user inherits no role or transaction settings. |
+| Upserts | Can the module infer a conflict target when `on_conflict` is absent? | Compare single and composite primary keys, a table without a primary key and a key changed after metadata refresh. Keep explicit targets working. |
+| Relationships | How should empty embeds, null filters, spread syntax and relationships through views, computed functions, RPCs or writes affect the result? | Compare parent inclusion, JSON shape and ambiguous relationships. Include a parent with no children and one with several. |
+| Aggregates and counts | Which rows contribute to an embedded aggregate or a grouped filter? When should `count=estimated` switch from exact counting to a planner estimate? | Exercise empty groups, ordering by aggregate, group filtering and page boundaries. Count the calls to a function that changes data. |
+| Representations | Which binary results beyond one row and one column can the selected media handler represent? | Compare exact bytes, content type, status and errors for empty, null and multi-row results. |
+
+Use the [PostgreSQL fixtures](../../../tests/pgrest/README.md) to compare
+reads and commands against separate, identically seeded databases. Run
+each command once per database. A response error can follow a successful
+commit, so inspect the final rows before drawing conclusions. Retain the
+[query and parameter limits](#current-hard-limits) and rerun the
+[cancellation and rollback tests](../../../tests/pgrest/pgrest.subrequest.container.test.js)
+when changing execution or pooling.
 
 ## Directive Reference
 
@@ -1596,8 +1618,10 @@ This section documents the Batch 12 hardening fixes that are now in place.
 
 ## Future Improvements
 
-- Relationship handling (embedded resources, foreign key expansion)
-- Bulk operations (multiple INSERT/UPDATE/DELETE)
+See [PostgREST query and transaction parity](#postgrest-query-and-transaction-parity)
+for SQL compatibility. The following ideas have separate requirements.
+
+- Bulk updates and deletes with per-row inputs
 - Materialized view support
 - Rate limiting and caching headers
 - Request/response compression

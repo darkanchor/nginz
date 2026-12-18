@@ -357,7 +357,35 @@ bun test tests/redis/redis.container.test.js
 
 ### Future Enhancements
 
-- **Cluster Support**: Redis Cluster mode routing
+#### Redis Cluster routing
+
+**Deferred in [review entry 5](../../../ROADMAP.md#deferred-module-enhancements).**
+Today `redis_pass` selects one server. The module sends one data command
+after any required AUTH. Applications that need cluster routing must
+provide it outside the module.
+
+An opt-in client would compute the slot from the exact key bytes sent to
+Redis, including [Redis hash tags](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/).
+For example, `{cart:42}:items` and `{cart:42}:total` share a slot. A first
+version could accept `MGET` only when all keys share a slot and reject a
+mixed request before sending any command. Preserve the 16-key limit, input
+order, duplicate keys and missing values.
+
+| Event | Proposed handling |
+|---|---|
+| `MOVED` | Refresh the slot owner and route the rejected command to that owner. |
+| `ASK` | Send `ASKING` and the command on the same target connection for this request only. Keep the existing slot owner. |
+| Timeout or disconnect after sending a write | Surface an uncertain outcome. Replaying `INCR` could increment a counter twice. |
+
+Bound redirects and total elapsed time across all attempts. Restrict
+targets to trusted cluster nodes. When ACL credentials are configured,
+wait for AUTH to succeed on each new connection before sending data
+commands. Test redirect loops and lost replies in the
+[mock suite](../../../tests/redis/redis.test.js). Add a multi-node fixture
+for slot migration and failover. Inspect the stored counter after a lost
+reply and verify a single increment. Keep the [standalone tests](../../../tests/redis/redis.container.test.js)
+and [njs subrequest checks](../../../tests/njs/redis-subrequest.test.js)
+passing with cluster mode disabled.
 
 ### References
 

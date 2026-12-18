@@ -292,8 +292,8 @@ A confirmed regression in any module takes precedence over the queue.
 
 ### Priority 1–3 verification · 2026-12-18
 
-All twelve entries above are closed. The scoped deferrals in entries 4,
-5, 6 and 11 remain separate decisions.
+All twelve entries above are closed. Entries 4, 5, 6 and 11 also identified
+[seven possible extensions](#deferred-module-enhancements) for later review.
 
 - `zig build test` passed 113 build steps and 348 tests. The final
   `WECHAT_NOTIFY_BENCHMARK=1 bun test --timeout 20000` run passed all
@@ -311,6 +311,23 @@ All twelve entries above are closed. The scoped deferrals in entries 4,
 - Website `aa59d9b` passed strict module validation, 38 tests, 54
   configuration examples and 2,070 internal links. Cloudflare Pages
   deployment `09d6bfc7` serves the updated static site.
+
+### Deferred module enhancements
+
+These proposals sit outside the completed reinforcement ledger. Each link
+describes the current behavior, the decision still needed and the regression
+tests a future implementation would have to pass. The entry numbers refer
+to the README review above.
+
+| Entry | Module and proposal | When to revisit |
+|---|---|---|
+| 4 | [ACME automatic renewal scheduling](src/modules/acme-nginx-module/README.md#automatic-renewal-scheduling) | An operator needs nginx to own renewal timing and can specify who verifies and activates the replacement certificate. |
+| 5 | [Redis Cluster routing](src/modules/redis-nginx-module/README.md#redis-cluster-routing) | A deployment needs slot routing and has defined how to handle redirects, keys in different slots and writes with lost replies. |
+| 5 | [pgrest SQL and PostgREST parity](src/modules/pgrest-nginx-module/README.md#postgrest-query-and-transaction-parity) | A reproducible request differs from PostgREST 16.4. Track individual cases in the [pgrest plan](src/modules/pgrest-nginx-module/ROADMAP.md). |
+| 6 | [Consul TTL caching for direct reads](src/modules/consul-nginx-module/README.md#ttl-caching-for-direct-reads) | Callers can specify the maximum delay they can tolerate before a KV change or ACL revocation takes effect. |
+| 11 | [GraphQL weighted field costs](src/modules/graphql-nginx-module/README.md#weighted-field-costs) | Measurements show that operations with similar field counts impose materially different resolver costs. |
+| 11 | [Additional JSON Schema keywords](src/modules/jsonschema-nginx-module/README.md#additional-schema-keywords) | A required schema cannot be expressed with the current subset and its evaluation cost can be bounded. |
+| 11 | [Streaming JSON projection](src/modules/transform-nginx-module/README.md#streaming-json-projection) | A real response exceeds the buffering budget and the caller can specify acceptable behavior for errors after headers are sent. |
 
 ### Earlier notes resolved during review
 

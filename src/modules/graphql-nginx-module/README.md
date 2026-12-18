@@ -109,7 +109,36 @@ file-backed bodies rather than copying them into request-pool memory.
 
 ### Phase 2: Future Enhancements
 
-- [ ] Query complexity scoring (field weights)
+#### Weighted field costs
+
+**Deferred in [review entry 11](../../../ROADMAP.md#deferred-module-enhancements).**
+Today `graphql_max_fields` counts every expanded field once. Consider
+weights if backend traces show that two operations with the same depth
+and field count consistently require very different amounts of work.
+
+For example, `query { id first: riskScore second: riskScore }` costs
+three fields today. If `id` had weight 1 and `riskScore` had weight 8,
+the proposed score would be 17. A budget of 16 would reject this query
+even though a three-field limit allows it. These numbers illustrate a
+possible policy. There is no weight directive in this release.
+
+An opt-in budget should use the underlying field name regardless of alias.
+Decide how to distinguish the same name under different parent paths and
+how to charge unlisted fields. The inspector does not resolve schema types
+or know the number of rows a resolver returns. Keep argument-dependent
+costs and list sizes under application control.
+
+Charge repeated spreads and conditional selections at each occurrence
+in the selected operation. Preserve hard parser limits on every definition
+and stop before a cost calculation can overflow. Extend the
+[selection tests](../../../tests/graphql/graphql.test.js) with exact and
+one-over budgets, aliases, repeated fragments, unselected operations and
+the disabled default. Compare worker CPU and peak memory in the
+[mixed workload](../../../tests/graphql/bounds.test.js) with scoring on
+and off.
+
+#### Other proposals
+
 - [ ] Persisted queries (query hash lookup)
 - [ ] Response caching
 - [ ] Field-level authorization

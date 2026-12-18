@@ -289,7 +289,40 @@ These variables expose per-request Consul state to `nginz-njs` scripted modules 
 
 ### Future Enhancements
 
-- [ ] Response caching with TTL
+#### TTL caching for direct reads
+
+**Deferred in [review entry 6](../../../ROADMAP.md#deferred-module-enhancements).**
+Each direct service, catalog or KV lookup currently queries Consul. Keep
+that default. The [membership poller](#membership-and-read-freshness)
+has a separate schedule and must never consume a cached direct response.
+
+First establish a maximum acceptable delay for each kind of lookup. With
+a 30-second TTL, a KV change or ACL revocation one second after a cache
+fill could go unnoticed for another 29 seconds. A route that needs the
+next read to observe the change should continue to query Consul directly.
+
+An opt-in cache would need to address three cases.
+
+- **Isolation.** Separate entries by upstream, TLS identity and trust
+  settings, datacenter, operation, service or key, tag and ACL identity.
+  Never expose a token in logs or metrics. A change in credentials or
+  trust settings on reload must prevent reuse of the old entry.
+- **Freshness.** Start the TTL after a complete successful read. Preserve
+  the difference between an empty service list, an empty KV value and a
+  missing key. On expiry, return the lookup error if refresh fails. Do not
+  silently extend the TTL on a timeout, denied request or TLS failure.
+- **Capacity.** Bound entry count and total bytes. Decide whether workers
+  share entries and how simultaneous misses coordinate. A hit must set
+  the same response and nginx variables as a fresh lookup.
+
+Extend the [read tests](../../../tests/consul/consul.test.js) to count
+backend requests before, at and after expiry, including two workers,
+two tokens, capacity pressure and a reload. Use the [TLS tests](../../../tests/consul/tls.test.js)
+to verify failed refreshes and the [membership tests](../../../tests/dynamic-upstreams/consul-tls.test.js)
+to verify independent polling.
+
+#### Other proposals
+
 - [ ] Blocking queries for real-time updates
 - [ ] Service registration endpoint
 - [ ] Health check integration

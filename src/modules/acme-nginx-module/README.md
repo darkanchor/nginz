@@ -78,6 +78,37 @@ fallback applies. Account creation publishes a complete file without
 overwriting a concurrent winner. A lost response after a remote side effect
 may require reconciliation with the CA before retrying an order.
 
+#### Automatic renewal scheduling
+
+**Deferred in [review entry 4](../../../ROADMAP.md#deferred-module-enhancements).**
+Use an external scheduler today. The existing `acme_allow_renewal` switch
+permits a trusted caller to start another order. It does not monitor
+expiry, wake a worker or reload a certificate.
+
+An internal scheduler would need an explicit opt-in and a policy for three
+decisions.
+
+1. **When to renew.** Read the installed certificate's expiry, choose a
+   renewal window and spread wakeups across domains. Define what to do
+   after downtime or a clock change. Report a missing or unreadable
+   certificate separately from a routine renewal.
+2. **Who advances the order.** Have workers share a per-domain claim with
+   the trigger path. A timer and a manual request racing through reload
+   must advance the same order. Honor `busy`, `retry` and `Retry-After`.
+   If the CA may have accepted an order before a disconnect, reconcile
+   that order before creating another one.
+3. **Who activates the result.** Verify the replacement chain, domain and
+   key match before handing it to the reload owner. Keep the last working
+   certificate available if issuance or activation fails. Report the
+   expiry of the certificate actually being served.
+
+Extend the [mock tests](../../../tests/acme/acme.test.js) with a controllable
+clock, two workers, a manual trigger at the renewal boundary, worker loss
+and a CA retry delay. Verify one order per domain and no timer activity
+when disabled. In [Pebble](../../../tests/acme/acme.container.test.js),
+check the certificate served before and after activation, key reuse and
+continued service when a replacement fails validation.
+
 #### Current Design Notes
 
 - Both `/.well-known/acme-challenge/*` and `/.well-known/acme-trigger` are intercepted in the nginx **ACCESS** phase, so they run before normal location content handlers.
@@ -459,6 +490,10 @@ http {
 ```
 
 ### Phase 2: Future Enhancements
+
+See [automatic renewal scheduling](#automatic-renewal-scheduling) for the
+single-instance proposal. Coordinating renewal across hosts is a separate
+problem.
 
 - [ ] **DNS-01 Challenge** - For wildcard certificates
 - [ ] **TLS-ALPN-01 Challenge** - Port 443 only validation

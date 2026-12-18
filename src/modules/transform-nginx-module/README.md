@@ -159,6 +159,41 @@ Current implementation has these limitations:
 
 ### Future Enhancements
 
+#### Streaming JSON projection
+
+**Deferred in [review entry 11](../../../ROADMAP.md#deferred-module-enhancements).**
+Both modes currently buffer a known-length JSON response up to
+`transform_response_max_size`. A candidate workload is a large export
+where a client needs only a small ID and a total. Capture representative
+documents, the selected output sizes and worker memory under concurrency
+before changing the filter.
+
+The main decision is when to release bytes. Suppose the requested ID
+appears in the first buffer and a duplicate key or truncated array appears
+in the last. Once the client has seen the ID, the filter cannot replace
+the response with `{}`. After headers are sent it also cannot change the
+status to 502.
+
+One opt-in design would parse input incrementally, discard unselected
+values and hold the selected output until the entire document validates.
+Bound total input, nesting, token size, duplicate-key tracking and buffered
+output separately. Preserve exact numbers and escaped strings across
+buffer boundaries. Sending output earlier would require a separate
+agreement with clients about how to recognize an incomplete response.
+
+Keep [single-path fallback](#single-path-behavior) on the buffered path.
+Returning the original response after discarding its prefix is impossible.
+The existing `transform_field` behavior must continue to withhold partial
+data on failure.
+
+Extend the [filter tests](../../../tests/transform/transform.test.js) with
+split UTF-8 and escape sequences, file buffers, unknown lengths, a malformed
+last chunk, slow readers, client aborts and SSI subrequests. Check exact
+output bytes and headers, bounded memory under backpressure and unchanged
+error handling when streaming is disabled.
+
+#### Other proposals
+
 - **Request Transform**: Transform request bodies before proxying
 - **JSONPath Filters**: Support `$.items[?(@.active)]` syntax
 - **XML Support**: XML-to-JSON transformation

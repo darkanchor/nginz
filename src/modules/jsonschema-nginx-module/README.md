@@ -90,6 +90,36 @@ independent of the 413 byte and file-buffer limits.
 - Unsupported or malformed schema keywords reject nginx configuration; they are never silently ignored
 - `jsonschema_body_max_size <size>;` is a location directive with a `1m` default; larger and file-backed bodies are rejected
 
+### Future enhancements
+
+#### Additional schema keywords
+
+**Deferred in [review entry 11](../../../ROADMAP.md#deferred-module-enhancements).**
+Use the [supported subset](#supported-schema-keywords) when configuring
+nginx. Keep other constraints in the application. Unknown keywords fail
+configuration even inside a nested `properties` or `items` schema.
+
+Start with a required schema and two payloads the current rules cannot
+distinguish. For example, `{"type":"string"}` accepts both `"draft"` and
+`"deleted"`. A caller might need `{"type":"string","enum":["draft","published"]}`
+to reject the latter. That schema is unsupported today. Before adding
+`enum`, define which JSON values can appear in the list, how equality
+works without coercion and how to bound comparisons for large lists.
+Treat `pattern` separately. It needs a defined matching syntax and a work
+limit even for a long string that almost matches.
+
+For each proposed keyword, extend the [schema tests](../../../tests/jsonschema/jsonschema.test.js)
+at three levels.
+
+1. Verify that `nginx -t` rejects malformed rules at the root and inside
+   arrays and objects. Keep rejecting every unsupported keyword.
+2. Test success, failure and the precise error path, such as `$[1].state`.
+   Check inheritance and keep undeclared properties valid by default.
+3. Account for the new work within the 10,000-visit budget or define a
+   separate bounded limit for operations such as matching. Measure CPU
+   and memory at the boundary. Preserve the distinction between validation
+   failure (400) and exceeding the request body limit (413).
+
 ### Documentation Audit Checklist
 
 - [x] Audit date: 2026-04-10
