@@ -265,6 +265,10 @@ A confirmed regression in any module takes precedence over the queue.
     defaults](tests/ratelimit/ratelimit.test.js). Alternating six 10k-request
     runs per mode (debug, ab keep-alive, concurrency 1, all three policies)
     gave overlapping throughput ranges, medians 4,400/s off and 4,315/s on.
+    `bd3a394` fixes an exporter callback private to each packaged object.
+    The [image regression](tests/prometheus/packaged-policy.mjs) caught
+    zero reported decisions for seven canary selections on `7f724c0`.
+    Run it on each release image in addition to the monolithic tests.
 11. [x] **[GraphQL](src/modules/graphql-nginx-module/README.md),
     [JSON Schema](src/modules/jsonschema-nginx-module/README.md) and
     [transform](src/modules/transform-nginx-module/README.md)**. (2026-12-18)
