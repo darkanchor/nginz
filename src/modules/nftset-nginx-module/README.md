@@ -251,6 +251,11 @@ Optional per-element timeout for auto-added entries. Encoded as milliseconds to 
 
 Enable a simple fixed-window per-IP rate limit in this context. Counting is shared across workers and scoped to the effective location config.
 
+With `nftset_ratelimit_rate 3r/s;` and no burst, the fourth request from
+the same IP within one window is denied even when a different worker
+handles it. A lagging worker clock used to restart the window early.
+Only a full second of elapsed time now resets the budget.
+
 #### nftset_ratelimit_burst
 
 *syntax:* `nftset_ratelimit_burst <N>;`

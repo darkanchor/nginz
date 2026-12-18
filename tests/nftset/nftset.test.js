@@ -145,12 +145,21 @@ describe("nftset-nginx-module", () => {
     test("shared ratelimit budget is enforced across multiple workers", async () => {
       await Bun.sleep(1100);
 
-      const statuses = await Promise.all(
-        Array.from({ length: 4 }, () => fetchClose(`${TEST_URL}/ratelimit`).then((res) => res.status))
-      );
+      const workers = new Set();
+      const request = async () => {
+        const res = await fetchClose(TEST_URL + "/ratelimit");
+        workers.add(res.headers.get("x-worker"));
+        await res.text();
+        return res.status;
+      };
+      const statuses = await Promise.all(Array.from({ length: 4 }, request));
 
       expect(statuses.filter((s) => s === 200).length).toBe(3);
       expect(statuses.filter((s) => s === 429).length).toBe(1);
+      const denied = await Promise.all(Array.from({ length: 24 }, request));
+      expect(denied).toEqual(Array(24).fill(429));
+      expect(workers.has(null)).toBe(false);
+      expect(workers.size).toBe(2);
     });
 
     test("child ratelimit burst can override inherited burst with zero", async () => {

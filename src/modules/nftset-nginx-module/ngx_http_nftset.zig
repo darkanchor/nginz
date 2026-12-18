@@ -625,7 +625,9 @@ fn ngx_http_nftset_lookup_cache_zone_init(zone: [*c]core.ngx_shm_zone_t, data: ?
 }
 
 fn rateLimitWindowExpired(window_start_ms: u64, current_ms: u64) bool {
-    return current_ms < window_start_ms or current_ms - window_start_ms >= 1000;
+    // ngx_current_msec is cached independently by each worker. Acquiring
+    // the shared lock later does not guarantee a newer event-loop tick.
+    return current_ms -| window_start_ms >= 1000;
 }
 
 fn getOrCreateRateLimitEntry(store: *nftset_ratelimit_store, rate_key: u64, current_ms: u64) *RateLimitEntry {
@@ -654,8 +656,7 @@ fn getOrCreateRateLimitEntry(store: *nftset_ratelimit_store, rate_key: u64, curr
     return slot;
 }
 
-fn checkRateLimit(store: *nftset_ratelimit_store, rate_key: u64, rate: ngx_uint_t, burst: ngx_uint_t) bool {
-    const current_ms = currentWindowMs();
+fn checkRateLimit(store: *nftset_ratelimit_store, rate_key: u64, rate: ngx_uint_t, burst: ngx_uint_t, current_ms: u64) bool {
     const entry = getOrCreateRateLimitEntry(store, rate_key, current_ms);
 
     if (rateLimitWindowExpired(entry.window_start_ms, current_ms)) {
@@ -663,7 +664,7 @@ fn checkRateLimit(store: *nftset_ratelimit_store, rate_key: u64, rate: ngx_uint_
         entry.count = 0;
     }
 
-    entry.last_used_ms = current_ms;
+    entry.last_used_ms = @max(entry.last_used_ms, current_ms);
     const limit = @as(u64, @intCast(rate)) + @as(u64, @intCast(burst));
     if (@as(u64, entry.count) < limit) {
         entry.count += 1;
@@ -1837,7 +1838,7 @@ fn ngx_http_nftset_access_handler(r: [*c]ngx_http_request_t) callconv(.c) ngx_in
         const shpool = getRateLimitShpool() orelse return NGX_DECLINED;
         const store = getRateLimitStore() orelse return NGX_DECLINED;
         shm.ngx_shmtx_lock(&shpool.*.mutex);
-        const allowed = checkRateLimit(store, rate_key, lcf.*.ratelimit_rate, lcf.*.ratelimit_burst);
+        const allowed = checkRateLimit(store, rate_key, lcf.*.ratelimit_rate, lcf.*.ratelimit_burst, currentWindowMs());
         shm.ngx_shmtx_unlock(&shpool.*.mutex);
         if (!allowed) {
             maybeApplyAutoban(r, lcf, lookup_enabled, table_fam, is_ipv6, elem_family, table_slice, ip_bytes);
@@ -2497,6 +2498,18 @@ test "shared cache hash probing preserves colliding identities" {
         .hit => |membership| try expectEqual(CacheMembership.not_in_set, membership),
         .miss => return error.TestUnexpectedResult,
     }
+}
+
+test "a stale worker timestamp must not replenish a shared one-second budget" {
+    var store = std.mem.zeroes(nftset_ratelimit_store);
+    try expect(checkRateLimit(&store, 1, 3, 0, 2000));
+    try expect(checkRateLimit(&store, 1, 3, 0, 2001));
+    try expect(checkRateLimit(&store, 1, 3, 0, 1999));
+    try expect(!checkRateLimit(&store, 1, 3, 0, 2001));
+    try expect(!checkRateLimit(&store, 1, 3, 0, 1998));
+    try expectEqual(2001, store.entries[0].last_used_ms);
+    try expect(!checkRateLimit(&store, 1, 3, 0, 2999));
+    try expect(checkRateLimit(&store, 1, 3, 0, 3000));
 }
 
 test "nftset module" {}
