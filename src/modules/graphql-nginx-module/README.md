@@ -134,3 +134,12 @@ file-backed bodies rather than copying them into request-pool memory.
 ### Engineering Audit Verdict (2026-07-12)
 
 **Historical verdict before F04.** This remains a bounded depth/introspection heuristic rather than a complete GraphQL parser. It handles block strings and escape parity, rejects fragment syntax it cannot safely expand, enforces `graphql_body_max_size` (1 MiB default), and rejects temp-file request bodies explicitly. A real GraphQL parser and semantic complexity model remain feature work rather than a hidden security guarantee.
+
+## Selecting a cost limit
+
+With `graphql_max_fields 4;`, selecting `Small` in
+`query Small { a b } query Large { a b c d e }` passes the location
+limit. Selecting `Large` fails it. Every definition must still pass the
+inspector's hard bounds. The field count gives the same cost to a cheap
+scalar and an expensive resolver. Enforce resolver-specific budgets in
+the application where the schema, argument sizes and actual costs are known.

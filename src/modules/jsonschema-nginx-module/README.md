@@ -102,3 +102,11 @@ independent of the 413 byte and file-buffer limits.
 ### Engineering Audit Verdict (2026-07-12)
 
 **Verdict: S1 POLICY SEMANTICS FIXED.** Validation remains a deliberately small schema subset, and configuration now recursively rejects every unsupported keyword, unknown type, and malformed supported keyword shape instead of silently weakening policy. `jsonschema_body_max_size` (1 MiB default) bounds copied bodies, temp-file bodies are rejected explicitly, and JSON media types are exact and case-insensitive. Broader JSON Schema vocabulary remains intentionally unsupported.
+
+## Adding validation without closing an object
+
+For example, `jsonschema '{"type":"object","properties":{"id":{"type":"integer"}}}';`
+rejects a fractional `id` but allows unrelated fields. Use
+`"additionalProperties":false` only for a closed contract. Unsupported
+keywords such as `pattern` cause a configuration error. Validate those
+constraints in the application before relying on them.

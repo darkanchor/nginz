@@ -182,3 +182,12 @@ Current implementation has these limitations:
 ### Engineering Audit Verdict (2026-07-12)
 
 **Verdict: S1 BUFFERING FIXED; STREAMING FEATURE DEFERRED.** Full-response transformation remains explicitly opt-in and memory-backed, but it now requires a known response length within a configurable 1 MiB default bound. Oversized or indeterminate JSON responses fail with 502 before their bodies are buffered. The filter consumes memory/file input buffers, preserves flush intent on its final output, and matches `application/json` exactly and case-insensitively. Streaming JSONPath evaluation remains a feature gap rather than a robustness prerequisite.
+
+## Choosing a response size
+
+For `transform_response $.data.value;`, budget for the entire JSON
+document, including fields that will be discarded. For example, a known
+3,072-byte response fits `transform_response_max_size 3k;` and a 3,073-byte
+response exceeds it. A selected string remains a quoted JSON string.
+Unknown-length responses cannot be validated against the same bound
+before sending headers. Use a separate route for streaming responses.
