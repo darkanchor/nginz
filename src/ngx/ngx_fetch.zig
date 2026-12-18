@@ -38,10 +38,87 @@ extern fn getsockopt(c_int, c_int, c_int, *c_int, *u32) c_int;
 extern fn inet_pton(c_int, [*:0]const u8, *anyopaque) c_int;
 extern fn fread(*anyopaque, usize, usize, *std.c.FILE) usize;
 
+extern fn fgets([*]u8, c_int, *std.c.FILE) ?[*]u8;
+
+// Preserve local aliases from the former getaddrinfo path. Load only at
+// configuration time and keep names and numeric addresses in that pool.
+// Never change the HTTP host, TLS SNI or certificate name to the address.
+pub const NameService = struct {
+    upstream: Resolver,
+    buckets: [256]?*Alias = @splat(null),
+
+    const Alias = struct {
+        name: []const u8,
+        address: []const u8,
+        next: ?*Alias = null,
+    };
+
+    fn bucket(name: []const u8) u8 {
+        var hash: u8 = 0;
+        for (name) |byte| hash = hash *% 31 +% std.ascii.toLower(byte);
+        return hash;
+    }
+
+    fn addLine(self: *NameService, pool: Pool, line: []const u8) !void {
+        var parts = std.mem.tokenizeAny(u8, line[0 .. std.mem.indexOfScalar(u8, line, '#') orelse line.len], " \t\r\n");
+        const address = parts.next() orelse return;
+        if (address.len > 45) return;
+        var ip: [16]u8 = undefined;
+        var buffer: [46]u8 = undefined;
+        @memcpy(buffer[0..address.len], address);
+        buffer[address.len] = 0;
+        const z = buffer[0..address.len :0];
+        if (inet_pton(std.c.AF.INET, z.ptr, &ip) != 1 and inet_pton(std.c.AF.INET6, z.ptr, &ip) != 1) return;
+        const allocator = core.poolAllocator(pool);
+        const saved = try allocator.dupe(u8, address);
+        while (parts.next()) |name| {
+            if (name.len > 255) continue;
+            const entry = try allocator.create(Alias);
+            entry.* = .{ .name = try allocator.dupe(u8, name), .address = saved };
+            var tail = &self.buckets[bucket(name)];
+            while (tail.*) |item| tail = &item.next;
+            tail.* = entry;
+        }
+    }
+
+    fn loadHosts(self: *NameService, pool: Pool) !void {
+        const file = std.c.fopen("/etc/hosts", "r") orelse return;
+        defer _ = std.c.fclose(file);
+        var buf: [8192]u8 = undefined;
+        var continuation = false;
+        while (fgets(&buf, buf.len, file) != null) {
+            const line = std.mem.sliceTo(&buf, 0);
+            const skip = continuation;
+            continuation = line.len == buf.len - 1 and line[line.len - 1] != '\n';
+            if (!skip and !continuation) try self.addLine(pool, line);
+        }
+    }
+
+    fn lookup(self: *const NameService, host: []const u8, out: *[16][]const u8) usize {
+        const name = std.mem.trimEnd(u8, host, ".");
+        var it = self.buckets[bucket(name)];
+        var count: usize = 0;
+        while (it) |entry| : (it = entry.next) {
+            if (!std.ascii.eqlIgnoreCase(name, entry.name)) continue;
+            out[count] = entry.address;
+            count += 1;
+            if (count == out.len) break;
+        }
+        return count;
+    }
+};
+
+pub fn resolver(cf: [*c]ngx.ngx_conf_t, configured: Resolver) ?*NameService {
+    const service = core.ngz_pcalloc(NameService, cf.*.pool) orelse return null;
+    service.* = .{ .upstream = dnsResolver(cf, configured) };
+    service.loadHosts(cf.*.pool) catch return null;
+    return service;
+}
+
 // Use the configured resolver. Otherwise read nameserver addresses once at
 // configuration time so existing hostname targets keep working without a
 // new directive. No getaddrinfo or filesystem I/O on worker requests.
-pub fn resolver(cf: [*c]ngx.ngx_conf_t, configured: Resolver) Resolver {
+fn dnsResolver(cf: [*c]ngx.ngx_conf_t, configured: Resolver) Resolver {
     if (configured != null and configured.*.connections.nelts > 0) return configured;
     const fp = std.c.fopen("/etc/resolv.conf", "r") orelse return null;
     defer _ = std.c.fclose(fp);
@@ -75,7 +152,7 @@ pub const Options = struct {
     wire: []const u8,
     tls: [*c]ssl.ngx_ssl_t = null,
     tls_name: ?[]const u8 = null,
-    dns: Resolver = null,
+    dns: ?*const NameService = null,
     timeout: Msec,
     max_body: usize,
     // Probes inspect a bounded prefix. Metadata must arrive in full.
@@ -151,8 +228,15 @@ pub const Client = struct {
             self.addr_count = 1;
             return self.connectNext();
         }
-        if (self.opts.dns == null) return self.finish(error.ResolveFailed);
-        const ctx = ngx_resolve_start(self.opts.dns, null);
+        const service = self.opts.dns orelse return self.finish(error.ResolveFailed);
+        var local: [16][]const u8 = undefined;
+        for (local[0..service.lookup(host, &local)]) |address| {
+            if (ngx_parse_addr(self.pool, &self.addresses[self.addr_count], @constCast(address.ptr), address.len) == core.NGX_OK)
+                self.addr_count += 1;
+        }
+        if (self.addr_count > 0) return self.connectNext();
+        if (service.upstream == null) return self.finish(error.ResolveFailed);
+        const ctx = ngx_resolve_start(service.upstream, null);
         if (ctx == null or @intFromPtr(ctx) == std.math.maxInt(usize)) return self.finish(error.ResolveFailed);
         // nginx lowercases DNS names in place.
         const mem = core.castPtr(u8, core.ngx_pnalloc(self.pool, host.len)) orelse {
@@ -407,4 +491,23 @@ test "incremental response framing enforces decoded length and detects truncatio
     var mixed = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n".*;
     frame = .{};
     try std.testing.expectError(error.Framing, frame.feed(&mixed, true, 5, false));
+}
+
+test "configuration pool retains hosts aliases in order without DNS or worker I/O" {
+    const logger = core.ngx_log_init(@constCast(""), @constCast(""));
+    const pool = core.ngx_create_pool(4096, logger) orelse return error.OutOfMemory;
+    defer core.ngx_destroy_pool(pool);
+    var service = NameService{ .upstream = null };
+    var line = "127.0.0.2  node.example\tAuth # private".*;
+    try service.addLine(pool, &line);
+    @memset(&line, 0);
+    try service.addLine(pool, "bad-ip auth");
+    try service.addLine(pool, "::1 auth");
+    var values: [16][]const u8 = undefined;
+    try std.testing.expectEqual(2, service.lookup("AUTH.", &values));
+    try std.testing.expectEqualStrings("127.0.0.2", values[0]);
+    try std.testing.expectEqualStrings("::1", values[1]);
+    try std.testing.expectEqual(1, service.lookup("Node.example", &values));
+    try std.testing.expectEqual(0, service.lookup("private", &values));
+    try std.testing.expectEqual(0, service.lookup("other", &values));
 }

@@ -335,6 +335,7 @@ fn flag_byte_offset(
 }
 
 test "http" {
+    _ = fetch;
     try expectEqual(@sizeOf(ngx_http_file_cache_node_t), 120);
     try expectEqual(@sizeOf(ngx_http_cache_t), 648);
     try expectEqual(@sizeOf(ngx_http_listen_opt_t), 72);

@@ -47,7 +47,7 @@ extern var ngx_exiting: ngx_uint_t;
 const fetch = http.fetch;
 var probe_ssl: [*c]ngx.ssl.ngx_ssl_t = null;
 var probe_ca: ngx_str_t = .{};
-var probe_dns: [*c]core.ngx_resolver_t = null;
+var probe_dns: ?*fetch.NameService = null;
 var service_job: ProbeJob = .{};
 
 // ── Probe feature flags ─────────────────────────────────────────────────────
@@ -1772,7 +1772,7 @@ fn setProbeCA(cf: [*c]ngx_conf_t, _: [*c]ngx_command_t, _: ?*anyopaque) callconv
 fn configureTransport(cf: [*c]ngx_conf_t) ngx_int_t {
     if (!healthcheck_probe_enabled and upstream_probe_count == 0 and peer_probe_count == 0 and probe_ca.len == 0) return NGX_OK;
     const clcf = core.castPtr(http.ngx_http_core_loc_conf_t, conf.ngx_http_conf_get_module_loc_conf(cf, &ngx_http_core_module)) orelse return NGX_ERROR;
-    probe_dns = fetch.resolver(cf, clcf.*.resolver);
+    probe_dns = fetch.resolver(cf, clcf.*.resolver) orelse return NGX_ERROR;
     var tls = healthcheck_probe_flags & PROBE_FLAG_TLS != 0 or probe_ca.len != 0;
     for (upstream_probes[0..upstream_probe_count]) |*p| tls = tls or p.flags & PROBE_FLAG_TLS != 0;
     for (peer_probes[0..peer_probe_count]) |*p| tls = tls or p.flags & PROBE_FLAG_TLS != 0;

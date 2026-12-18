@@ -110,7 +110,7 @@ const oidc_loc_conf = extern struct {
     keys_job: ?*Job,
     threads: ?*core.ngx_thread_pool_t,
     tls: [*c]ssl.ngx_ssl_t,
-    dns: [*c]core.ngx_resolver_t,
+    dns: ?*fetch.NameService,
     trusted_certificate: ngx_str_t,
     metadata_timeout: ngx_msec_t,
 };
@@ -1982,7 +1982,7 @@ fn merge_loc_conf(
     if (c.*.metadata_timeout == 0) return conf.NGX_CONF_ERROR;
     if (c.*.enabled == 1) {
         const clcf = core.castPtr(http.ngx_http_core_loc_conf_t, conf.ngx_http_conf_get_module_loc_conf(cf, &ngx_http_core_module)) orelse return conf.NGX_CONF_ERROR;
-        c.*.dns = fetch.resolver(cf, clcf.*.resolver);
+        c.*.dns = fetch.resolver(cf, clcf.*.resolver) orelse return conf.NGX_CONF_ERROR;
         c.*.threads = core.ngx_thread_pool_add(cf, null) orelse return conf.NGX_CONF_ERROR;
         c.*.tls = core.ngz_pcalloc(ssl.ngx_ssl_t, cf.*.pool) orelse return conf.NGX_CONF_ERROR;
         if (!ssl.configure_verified_client(cf, c.*.tls)) return conf.NGX_CONF_ERROR;

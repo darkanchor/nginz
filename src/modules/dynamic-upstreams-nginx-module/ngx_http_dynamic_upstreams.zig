@@ -105,7 +105,7 @@ const dynamic_upstreams_loc_conf = extern struct {
     consul_tls_name: ngx_str_t,
     consul_trusted_certificate: ngx_str_t,
     ssl: [*c]ngx.ssl.ngx_ssl_t,
-    dns: [*c]core.ngx_resolver_t,
+    dns: ?*fetch.NameService,
 };
 
 const RefreshEntry = struct {
@@ -621,7 +621,7 @@ fn merge_loc_conf(cf: [*c]ngx_conf_t, parent: ?*anyopaque, child: ?*anyopaque) c
                 return @constCast("Consul trust and name require dynamic_upstreams_consul_tls on");
             }
             const clcf = core.castPtr(http.ngx_http_core_loc_conf_t, conf.ngx_http_conf_get_module_loc_conf(cf, &ngx_http_core_module)) orelse return conf.NGX_CONF_ERROR;
-            c.*.dns = fetch.resolver(cf, clcf.*.resolver);
+            c.*.dns = fetch.resolver(cf, clcf.*.resolver) orelse return conf.NGX_CONF_ERROR;
             for ([_]ngx_str_t{ c.*.consul_host, c.*.consul_tls_name, c.*.consul_token, c.*.consul_service, c.*.consul_dc, c.*.consul_tag }) |arg| {
                 if (arg.len > 0 and std.mem.indexOfAny(u8, arg.data[0..arg.len], "\r\n\x00") != null) return @constCast("invalid Consul request field");
             }

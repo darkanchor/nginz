@@ -59,6 +59,9 @@ The worker handles HTTP and verified HTTPS asynchronously. Local metadata
 files use nginx's default thread pool. Each metadata document is limited
 to 1 MiB. Configure `resolver` for DNS endpoints or use the nameservers
 nginx reads from `/etc/resolv.conf` when loading the configuration.
+Local aliases in `/etc/hosts` are loaded at configuration time and checked
+before DNS. Reload after changing the file. Use fully qualified DNS names
+for remote services. The asynchronous resolver does not expand search domains.
 
 ### Time Handling
 

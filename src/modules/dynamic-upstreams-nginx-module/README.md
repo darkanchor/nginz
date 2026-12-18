@@ -215,7 +215,7 @@ Current PATCH contract:
 - [x] worker-events fanout on activation is implemented
 - [x] operational fields for last success and last error are exposed
 - [x] health-aware activation is implemented
-- [x] `consul` source mode implemented with blocking TCP adapter
+- [x] `consul` source mode supports asynchronous HTTP and verified HTTPS
 
 ### Failure Handling
 
@@ -391,7 +391,7 @@ Implemented in this slice:
 - **No-op refresh on unchanged source**: polling the same peer list does not churn generations or emit duplicate activation events.
 - **Health-aware activation**: both `PUT` and timer-driven refresh filter candidate peers through `ngz_healthcheck_is_peer_eligible()` before activation and keep the last good snapshot if every peer is currently ineligible.
 
-- **`consul` source mode**: worker-0 timer polls `GET /v1/health/service/<name>?passing=true` using nonblocking nginx read/write events, converts the response into a peer snapshot, and activates it with the same last-good semantics as the static source.  The consul address must be an IP literal (no DNS).  Connection and read timeouts are 5 seconds.
+- **`consul` source mode**: worker-0 timer polls `GET /v1/health/service/<name>?passing=true` using nonblocking nginx read/write events, converts the response into a peer snapshot, and activates it with the same last-good semantics as the static source.  The Consul endpoint accepts a hostname or an IP address. DNS, connection, TLS and reads share a one-second deadline.
 
 ---
 
@@ -416,6 +416,9 @@ A shared lease prevents overlapping polls across reload. The adapter defaults
 to HTTP and has its own TLS settings. It accepts a host and port, using the
 nginx resolver for DNS. Failed TLS, timeout, broken framing and malformed
 catalogs retain the last good membership. A valid `[]` publishes zero peers.
+Local aliases in `/etc/hosts` are loaded at configuration time and checked
+before DNS. Reload after changing the file. Use fully qualified DNS names
+for remote services. The asynchronous resolver does not expand search domains.
 
 Managed requests keep a generation pinned through retries and release it
 at request cleanup, including client disconnects. Round robin also honors

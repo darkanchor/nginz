@@ -168,6 +168,9 @@ snapshot. One timeout covers DNS, connect, TLS, send and response reads.
 Configure nginx `resolver` in `http` for DNS targets. Without it the client
 uses nameservers from `/etc/resolv.conf` at configuration time. A numeric
 address or `localhost` (IPv4 loopback) needs no DNS lookup.
+Local aliases in `/etc/hosts` are loaded at configuration time and checked
+before DNS. Reload after changing the file. Use fully qualified DNS names
+for remote services. The asynchronous resolver does not expand search domains.
 
 **HTTPS migration**. Older probes accepted unverified certificates. All three
 probe types now verify the chain against system roots and match the DNS name
