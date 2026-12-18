@@ -177,30 +177,31 @@ A confirmed regression in any module takes precedence over the queue.
 
 ### Priority 1 · Worker availability and correctness
 
-1. [ ] **[Health checks](src/modules/healthcheck-nginx-module/README.md)**.
-   HTTPS probes currently establish TLS without verifying the peer.
-   DNS, connect and reads can block a worker. Add verified peer identity,
-   private trust and event-driven I/O with a total deadline. Test a private
-   CA, wrong host, untrusted cert, slow DNS and a stalled response while an
-   unrelated request completes. Preserve service-only readiness and the
-   unprobed peer default. Document the migration for any TLS bug fix.
-2. [ ] **[OIDC](src/modules/oidc-nginx-module/README.md)**. Move blocking
-   discovery and JWKS refresh off the request path. Retain the 1 MiB
-   metadata limit and fail-closed unknown `kid` behavior. Test stalled
-   refresh, cancellation, TLS negatives and concurrent unknown-key requests.
-   The ACME private-CA tests do not exercise this client.
-3. [ ] **[Dynamic upstreams](src/modules/dynamic-upstreams-nginx-module/README.md)
-   and [upstream balancer](src/modules/upstream-balancer-nginx-module/README.md)**.
-   Extend the replacement/reload proof with simultaneous PATCH, drain,
-   retries and client aborts. Assert generation pins drain to zero, no
-   writes strand old peers and undrain still respects health and slow start.
-   Verify one refresh owner after reload. Measure PUT lock time before
-   changing snapshot allocation.
-4. [ ] **[ACME](src/modules/acme-nginx-module/README.md)**. Cover delayed
-   response bodies, disconnects, lost workers, exhausted claims and
-   account-key creation for two domains. Test explicit renewal from a
-   completed session with Pebble before offering renewal scheduling.
-   Retain one order for overlapping callers and an external scheduler.
+1. [x] **[Health checks](src/modules/healthcheck-nginx-module/README.md)**. (2026-12-18)
+   `37d6856` verifies peer identity and private trust. Timers drive DNS,
+   connect, TLS and response reads under one deadline. [Transport tests](tests/healthcheck/transport.test.js)
+   cover slow DNS, stalled reads and TLS failures on one worker. The
+   [existing suite](tests/healthcheck/healthcheck.test.js) covers readiness and reload.
+2. [x] **[OIDC](src/modules/oidc-nginx-module/README.md)**. (2026-12-18)
+   `0e831a6` shares pending discovery and JWKS per location and worker.
+   [Refresh tests](tests/oidc/refresh.test.js) cover cancellation, TLS negatives,
+   stalls and eight simultaneous unknown keys sharing one refresh.
+   [Session tests](tests/oidc/oidc.test.js) retain the 1 MiB limit.
+3. [x] **[Dynamic upstreams](src/modules/dynamic-upstreams-nginx-module/README.md)
+   and [upstream balancer](src/modules/upstream-balancer-nginx-module/README.md)**. (2026-12-18)
+   `6a9ecce` keeps pins until request cleanup, checks drains under the
+   write lock and rejects stale membership PATCH with 409. [Two-worker tests](tests/dynamic-upstreams/lifetime.test.js)
+   mix retries, client aborts, concurrent writes and reload. Retired pins
+   return to zero. Activation lock samples on a debug build ranged from
+   5–16 µs for two peers and 342–835 µs for 256. Allocation is unchanged.
+   [Balancer tests](tests/upstream-balancer/upstream-balancer.test.js) retain slow-start gating.
+4. [x] **[ACME](src/modules/acme-nginx-module/README.md)**. (2026-12-18)
+   `fa0978c` commits complete replies before returning a step, publishes
+   the first account key atomically and recovers dead worker claims.
+   [Mock tests](tests/acme/acme.test.js) cover delayed bodies, cancellation,
+   worker loss, two domains, capacity and one order through reload.
+   [Pebble](tests/acme/acme.container.test.js) verified explicit renewal with new
+   certificate bytes and unchanged keys. Scheduling stays external.
 
 ### Priority 2 · Integration and load coverage
 
@@ -212,11 +213,12 @@ A confirmed regression in any module takes precedence over the queue.
    and one Redis mutation. Keep the [pgrest plan](src/modules/pgrest-nginx-module/ROADMAP.md)
    for SQL parity. Defer Redis Cluster until routing and retry semantics
    preserve non-idempotent operations.
-6. [ ] **[Consul](src/modules/consul-nginx-module/README.md)**. Extend
-   verified HTTPS to the separate membership adapter. Confirm timeout,
-   malformed and failed TLS responses retain the last good generation.
-   Keep a valid empty catalog distinct. Evaluate opt-in TTL caching after
-   those tests. Preserve the default of one read per lookup.
+6. [x] **[Consul](src/modules/consul-nginx-module/README.md)**. (2026-12-18)
+   `6a9ecce` adds opt-in verified TLS for membership. [Two-worker reload tests](tests/dynamic-upstreams/consul-tls.test.js)
+   verify one refresh owner, retention on timeout, malformed replies and
+   TLS failure, and removal on a valid empty catalog. Keep the [direct client](tests/consul)
+   at one read per lookup. Defer TTL caching until callers specify an
+   acceptable delay for ACL revocation and KV changes.
 7. [ ] **[nftset](src/modules/nftset-nginx-module/README.md) and
    [WAF](src/modules/waf-nginx-module/README.md)**. Measure worker latency
    on Netlink timeouts and high-contention reputation lookups. Test
