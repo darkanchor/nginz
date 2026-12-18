@@ -88,18 +88,33 @@ http {
     for (const [name, trust] of [["wrong.test", true], ["consul.test", false]]) {
       write(name, trust);
       await reloadNginz();
-      const saved = await until(s => s.last_error_code === 5002);
+      // The preceding bad configuration can leave the same error code
+      // behind. Require a fresh failed poll after each reload.
+      const reloadedAt = Date.now();
+      const saved = await until(s => s.last_error_code === 5002 && s.last_error_at_msec > reloadedAt);
       expect(saved.generation).toBe(1);
       expect(saved.peers).toEqual(good.peers);
       const n = requests.length;
       await Bun.sleep(250);
       expect(requests.length).toBe(n);
     }
+    // Recover trust first. During graceful reload a retiring worker with
+    // the previous trust store can still report a failed attempt, even
+    // after a new worker has published an updated catalog.
     write();
-    mode = "empty";
+    mode = "good";
     await reloadNginz();
+    const reloadedAt = Date.now();
+    const recovered = await until(s => !s.last_error_code && s.last_success_at_msec > reloadedAt);
+    expect(recovered.generation).toBe(1);
+    expect(recovered.peers).toEqual(good.peers);
+    mode = "empty";
     const empty = await until(s => s.generation === 2 && s.peer_count === 0);
     expect(empty.last_error_code).toBe(0);
+    const repeated = await until(s => s.last_success_at_msec > empty.last_success_at_msec);
+    expect(repeated.last_error_code).toBe(0);
+    expect(repeated.generation).toBe(2);
+    expect(repeated.peer_count).toBe(0);
     expect((await get("/proxy")).status).toBe(502);
     expect(requests.every(t => t === "test-token")).toBe(true);
     expect(readFileSync(runtime + "/logs/error.log", "utf8")).not.toContain("exited on signal");

@@ -514,6 +514,12 @@ Comparison against the [GetPageSpeed nftset-access module](https://nginx-extras.
 
 **Verdict: S1 BOUNDED; S2 CACHE CONTENTION REDUCED.** Shared zones are cycle-safe, rate limits use a rolling shared 1,000 ms window, and synchronous Netlink receives are capped at 10 ms. Shared lookup-cache reads no longer zero every expired slot while holding the mutex; reclamation stays on the store path. Shared insertion and lookup now begin at the key's hash bucket and linearly probe with full identity comparison, giving normal hits near-constant lock time while preserving collision correctness and eviction semantics. The 33-case mock and 35-case live suites are green.
 
+## Build availability
+
+Use `zig build` on Linux for nftset. The standard 1.30 Debian and Alpine
+images, including Pro and Enterprise, omit this module. The native Docker
+fixture compiles the source build in isolation.
+
 ## Lookup latency and failures
 
 With `nftset_cache_ttl 0;` each request reaches the kernel. A missing reply

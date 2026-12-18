@@ -11,6 +11,26 @@ function fetchClose(url, init = {}) {
   return fetch(url, { ...init, headers });
 }
 
+async function readCounter(name) {
+  const res = await fetchClose(TEST_URL + "/metrics");
+  expect(res.status).toBe(200);
+  const sample = (await res.text()).split("\n").find(line => line.startsWith(name + " "));
+  expect(sample).toBeDefined();
+  return Number(sample.slice(name.length + 1));
+}
+
+async function expectCounter(name, expected) {
+  // Another worker can scrape before the final response reaches the log
+  // phase. Poll only the scrape. Never replay the traffic being measured.
+  let actual = 0;
+  for (let i = 0; i < 50; i++) {
+    actual = await readCounter(name);
+    if (actual >= expected) break;
+    await Bun.sleep(10);
+  }
+  expect(actual).toBe(expected);
+}
+
 describe("prometheus module", () => {
   beforeAll(async () => {
     await startNginz(`tests/${MODULE}/nginx.conf`, MODULE);
@@ -85,90 +105,29 @@ describe("prometheus module", () => {
   });
 
   describe("request counting", () => {
-    test("counts 2xx responses", async () => {
-      // Make some 2xx requests
-      for (let i = 0; i < 5; i++) {
-        await fetchClose(`${TEST_URL}/api`);
+    async function checkIncrease(counter, path, status, requests) {
+      const initial = await readCounter(counter);
+      for (let i = 0; i < requests; i++) {
+        const res = await fetchClose(TEST_URL + path, { redirect: "manual" });
+        expect(res.status).toBe(status);
+        await res.arrayBuffer();
       }
+      await expectCounter(counter, initial + requests);
+    }
 
-      const res = await fetchClose(`${TEST_URL}/metrics`);
-      const body = await res.text();
-
-      // Extract 2xx count
-      const match = body.match(/nginx_http_requests_by_status\{status="2xx"\} (\d+)/);
-      expect(match).not.toBeNull();
-      const count = parseInt(match[1]);
-      expect(count).toBeGreaterThanOrEqual(5);
-    });
-
-    test("counts 4xx responses", async () => {
-      // Make some 4xx requests
-      for (let i = 0; i < 3; i++) {
-        await fetchClose(`${TEST_URL}/notfound`);
-      }
-
-      const res = await fetchClose(`${TEST_URL}/metrics`);
-      const body = await res.text();
-
-      // Extract 4xx count
-      const match = body.match(/nginx_http_requests_by_status\{status="4xx"\} (\d+)/);
-      expect(match).not.toBeNull();
-      const count = parseInt(match[1]);
-      expect(count).toBeGreaterThanOrEqual(3);
-    });
-
-    test("counts 5xx responses", async () => {
-      // Make some 5xx requests
-      for (let i = 0; i < 2; i++) {
-        await fetchClose(`${TEST_URL}/error`);
-      }
-
-      const res = await fetchClose(`${TEST_URL}/metrics`);
-      const body = await res.text();
-
-      // Extract 5xx count
-      const match = body.match(/nginx_http_requests_by_status\{status="5xx"\} (\d+)/);
-      expect(match).not.toBeNull();
-      const count = parseInt(match[1]);
-      expect(count).toBeGreaterThanOrEqual(2);
-    });
-
-    test("counts 3xx responses", async () => {
-      // Make some 3xx requests (don't follow redirects)
-      for (let i = 0; i < 2; i++) {
-        await fetchClose(`${TEST_URL}/redirect`, { redirect: "manual" });
-      }
-
-      const res = await fetchClose(`${TEST_URL}/metrics`);
-      const body = await res.text();
-
-      // Extract 3xx count
-      const match = body.match(/nginx_http_requests_by_status\{status="3xx"\} (\d+)/);
-      expect(match).not.toBeNull();
-      const count = parseInt(match[1]);
-      expect(count).toBeGreaterThanOrEqual(2);
-    });
+    for (const [group, path, status, requests] of [
+      ["2xx", "/api", 200, 5],
+      ["4xx", "/notfound", 404, 3],
+      ["5xx", "/error", 500, 2],
+      ["3xx", "/redirect", 302, 2],
+    ]) {
+      test("counts " + group + " responses", async () => {
+        await checkIncrease('nginx_http_requests_by_status{status="' + group + '"}', path, status, requests);
+      });
+    }
 
     test("total requests increases", async () => {
-      // Get initial count
-      const res1 = await fetchClose(`${TEST_URL}/metrics`);
-      const body1 = await res1.text();
-      const match1 = body1.match(/nginx_http_requests_total (\d+)/);
-      const initialCount = parseInt(match1[1]);
-
-      // Make more requests
-      for (let i = 0; i < 10; i++) {
-        await fetchClose(`${TEST_URL}/`);
-      }
-
-      // Get new count
-      const res2 = await fetchClose(`${TEST_URL}/metrics`);
-      const body2 = await res2.text();
-      const match2 = body2.match(/nginx_http_requests_total (\d+)/);
-      const newCount = parseInt(match2[1]);
-
-      // Should have increased by at least 10
-      expect(newCount).toBeGreaterThanOrEqual(initialCount + 10);
+      await checkIncrease("nginx_http_requests_total", "/", 200, 10);
     });
 
     test("does not count /metrics endpoint itself", async () => {
@@ -222,31 +181,18 @@ describe("prometheus module", () => {
       await fetchClose(`${TEST_URL}/notfound`);
       await fetchClose(`${TEST_URL}/error`);
 
-      const res2 = await fetchClose(`${TEST_URL}/metrics`);
-      const body2 = await res2.text();
-      const match2 = body2.match(/nginx_http_request_duration_seconds_count (\d+)/);
-      const newCount = parseInt(match2[1]);
-
-      expect(newCount).toBeGreaterThanOrEqual(initialCount + 4);
+      await expectCounter("nginx_http_request_duration_seconds_count", initialCount + 4);
     });
 
     test("aggregates request counts across multiple workers", async () => {
-      const beforeRes = await fetchClose(`${TEST_URL}/metrics`);
-      const beforeBody = await beforeRes.text();
-      const beforeMatch = beforeBody.match(/nginx_http_requests_total (\d+)/);
-      const initialCount = parseInt(beforeMatch[1]);
-
+      const initialCount = await readCounter("nginx_http_requests_total");
       const requestCount = 40;
-      await Promise.all(
-        Array.from({ length: requestCount }, () => fetchClose(`${TEST_URL}/api`))
-      );
-
-      const afterRes = await fetchClose(`${TEST_URL}/metrics`);
-      const afterBody = await afterRes.text();
-      const afterMatch = afterBody.match(/nginx_http_requests_total (\d+)/);
-      const newCount = parseInt(afterMatch[1]);
-
-      expect(newCount).toBe(initialCount + requestCount);
+      await Promise.all(Array.from({ length: requestCount }, async () => {
+        const res = await fetchClose(TEST_URL + "/api");
+        expect(res.status).toBe(200);
+        await res.arrayBuffer();
+      }));
+      await expectCounter("nginx_http_requests_total", initialCount + requestCount);
     });
   });
 
@@ -260,7 +206,8 @@ describe("prometheus module", () => {
       await fetchClose(`${TEST_URL}/api`);
       await fetchClose(`${TEST_URL}/notfound`);
 
-      const after = await fetchClose(`${TEST_URL}/vars`);
+      await expectCounter("nginx_http_requests_total", initialCount + 4);
+      const after = await fetchClose(TEST_URL + "/vars");
       expect(after.status).toBe(200);
       const nextCount = Number(after.headers.get("x-prometheus-requests-total"));
 
@@ -286,7 +233,8 @@ describe("prometheus module", () => {
       await fetchClose(`${TEST_URL}/notfound`);
       await fetchClose(`${TEST_URL}/error`);
 
-      const after = await fetchClose(`${TEST_URL}/vars`);
+      await expectCounter("nginx_http_requests_total", initialCount + 3);
+      const after = await fetchClose(TEST_URL + "/vars");
       expect(after.status).toBe(200);
 
       const total = Number(after.headers.get("x-prometheus-requests-total"));
