@@ -182,6 +182,8 @@ A confirmed regression in any module takes precedence over the queue.
    connect, TLS and response reads under one deadline. [Transport tests](tests/healthcheck/transport.test.js)
    cover slow DNS, stalled reads and TLS failures on one worker. The
    [existing suite](tests/healthcheck/healthcheck.test.js) covers readiness and reload.
+   `fbfd378` preserves local hosts aliases for probes, OIDC and Consul.
+   [Transport unit tests](src/ngx/ngx_fetch.zig) cover alias lifetimes and framing.
 2. [x] **[OIDC](src/modules/oidc-nginx-module/README.md)**. (2026-12-18)
    `0e831a6` shares pending discovery and JWKS per location and worker.
    [Refresh tests](tests/oidc/refresh.test.js) cover cancellation, TLS negatives,
@@ -229,6 +231,10 @@ A confirmed regression in any module takes precedence over the queue.
    passed IPv6 and cache invalidation. The [WAF test](tests/waf/waf.test.js)
    mixed 576 lookups at 24 concurrency across two replacement workers and
    256 live bans. Observed p95 was 23 ms on a busy debug host.
+   `4d572d4` fixes early shared-budget resets from a stale worker tick.
+   The [unit regression](src/modules/nftset-nginx-module/ngx_http_nftset.zig)
+   reproduced a fourth admission under a three-request budget.
+   [Two-worker coverage](tests/nftset/nftset.test.js) checks continued denial.
 8. [x] **[Worker events](src/modules/worker-events-nginx-module/README.md),
    [cache tags](src/modules/cache-tags-nginx-module/README.md) and
    [cache purge](src/modules/cache-purge-nginx-module/README.md)**. (2026-12-18)
@@ -247,24 +253,38 @@ A confirmed regression in any module takes precedence over the queue.
 
 ### Priority 3 · Opt-in extensions and maintenance
 
-10. [ ] **[Circuit breaker](src/modules/circuit-breaker-nginx-module/README.md),
+10. [x] **[Circuit breaker](src/modules/circuit-breaker-nginx-module/README.md),
     [canary](src/modules/canary-nginx-module/README.md),
     [rate limiting](src/modules/ratelimit-nginx-module/README.md) and
-    [Prometheus](src/modules/prometheus-nginx-module/README.md)**. Prefer
-    bounded outcome and saturation counters before adding routing modes.
-    Reconcile with log counts and test overhead, label limits, reload,
-    stable cohorts and one-second defaults.
-11. [ ] **[GraphQL](src/modules/graphql-nginx-module/README.md),
+    [Prometheus](src/modules/prometheus-nginx-module/README.md)**. (2026-12-18)
+    `94a09ea` adds opt-in `prometheus_outcomes` with eleven fixed series.
+    [Two-worker reconciliation](tests/prometheus/outcomes.test.js) exposed a
+    null-pointer panic at circuit 65. Saturation now returns 503 and leaves
+    the original 64 live. Tests cover 1,024 rate buckets, stable cohorts,
+    [route limits](tests/prometheus/routes.test.js), reload and [one-second
+    defaults](tests/ratelimit/ratelimit.test.js). Alternating six 10k-request
+    runs per mode (debug, ab keep-alive, concurrency 1, all three policies)
+    gave overlapping throughput ranges, medians 4,400/s off and 4,315/s on.
+11. [x] **[GraphQL](src/modules/graphql-nginx-module/README.md),
     [JSON Schema](src/modules/jsonschema-nginx-module/README.md) and
-    [transform](src/modules/transform-nginx-module/README.md)**. Assess
-    weighted fields, further schema keywords and streaming separately.
-    Require a failing use case and bounded CPU/memory tests. Recheck
-    selected operations, open objects and legacy single-path extraction.
-12. [ ] **[Hello](src/modules/hello-nginx-module/README.md),
+    [transform](src/modules/transform-nginx-module/README.md)**. (2026-12-18)
+    `f3fdda9` exercises [mixed inspection](tests/graphql/bounds.test.js).
+    768 requests took 0.27 worker CPU seconds with 16 KiB additional peak
+    RSS after warmup. Configured limits select one operation while hard
+    bounds apply to every definition. Keep uniform field cost until a
+    resolver workload needs weights. Keep objects open by default and
+    [unsupported keywords](tests/jsonschema/jsonschema.test.js) explicit
+    until a required schema fails. Retain [single-path extraction](tests/transform/transform.test.js)
+    and bounded buffering. Streaming needs a concrete large-document case
+    and an error contract after headers have been sent.
+12. [x] **[Hello](src/modules/hello-nginx-module/README.md),
     [echoz](src/modules/echoz-nginx-module/README.md) and
-    [request ID](src/modules/requestid-nginx-module/README.md)**. Tighten
-    example content metadata and add GET/HEAD parity checks. Keep echo
-    status and filter coverage, valid incoming IDs and UUID fallback.
+    [request ID](src/modules/requestid-nginx-module/README.md)**. (2026-12-18)
+    `fff86c7` fixes [Hello](tests/hello/hello.test.js) type and length and
+    [Echoz](tests/echoz/echoz.test.js) body-only filters advertising stale
+    lengths. GET and HEAD tests check status, filters, empty HEAD bodies,
+    [request ID](tests/requestid/requestid.test.js) boundaries and UUID4
+    fallback. POST and SSI behavior remain covered.
 
 ### Earlier notes resolved during review
 
