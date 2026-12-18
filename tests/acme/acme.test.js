@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
-import { existsSync, mkdirSync, rmSync, readFileSync } from "fs";
+import { existsSync, mkdirSync, rmSync, readFileSync, realpathSync } from "fs";
 import { join } from "path";
 import {
   startNginz,
@@ -539,6 +539,121 @@ describe("acme module", () => {
     expect(orders).toBe(1);
     expect(acmeMock.orders.size).toBe(1);
   }, 20000);
+
+  test("simultaneous domains keep one account key and disabled renewal cannot reset a session", async () => {
+    await restartAcmeEnvironment();
+    const file = "tests/acme/runtime/acme/account.key";
+    const second = "http://127.0.0.1:8889";
+    const initialized = await Promise.all([TEST_URL, second].map(async url => {
+      expect((await triggerAcmeFlow(url)).status).toBe("initialized");
+      return readFileSync(file, "utf8");
+    }));
+    expect(initialized[0]).toBe(initialized[1]);
+    expect(initialized[0]).toContain("PRIVATE KEY");
+    const attempt = await fetchClose(TEST_URL + "/.well-known/acme-trigger?renew=1", { method: "POST" });
+    expect(attempt.status).toBe(403);
+    for (let i = 0; i < 3; i++) {
+      const results = await Promise.all([triggerAcmeFlow(), triggerAcmeFlow(second)]);
+      expect(results.map(x => x.status)).toEqual(["started", "started"]);
+    }
+    expect(readFileSync(file, "utf8")).toBe(initialized[0]);
+  }, 12000);
+
+  test("delayed directory bodies are read to completion, including chunked framing", async () => {
+    await restartAcmeEnvironment();
+    const original = acmeMock.handleRequest.bind(acmeMock);
+    let delayed = 0;
+    acmeMock.handleRequest = async req => {
+      const res = await original(req);
+      if (new URL(req.url).pathname !== "/directory") return res;
+      const payload = new Uint8Array(await res.arrayBuffer());
+      const headers = new Headers(res.headers);
+      if (delayed++ === 0) headers.set("Content-Length", String(payload.length));
+      else headers.delete("Content-Length");
+      return new Response(new ReadableStream({
+        async start(out) {
+          out.enqueue(payload.slice(0, 15));
+          await Bun.sleep(150);
+          out.enqueue(payload.slice(15));
+          out.close();
+        },
+      }), { headers });
+    };
+    for (const base of [TEST_URL, "http://127.0.0.1:8889"]) {
+      await triggerAcmeFlow(base);
+      const start = Date.now();
+      expect((await triggerAcmeFlow(base)).status).toBe("started");
+      expect(Date.now() - start).toBeGreaterThanOrEqual(120);
+      const next = await fetchClose(base + "/.well-known/acme-trigger");
+      expect(next.headers.get("x-acme-step")).toBe("need_nonce");
+    }
+    expect(delayed).toBe(2);
+  }, 12000);
+
+  test("a disconnected trigger releases its domain claim", async () => {
+    await restartAcmeEnvironment();
+    await triggerAcmeFlow();
+    const original = acmeMock.handleRequest.bind(acmeMock);
+    const gate = Promise.withResolvers();
+    const hit = Promise.withResolvers();
+    acmeMock.handleRequest = async req => {
+      acmeMock.handleRequest = original;
+      hit.resolve();
+      await gate.promise;
+      return original(req);
+    };
+    const controller = new AbortController();
+    const req = fetchClose(TEST_URL + "/.well-known/acme-trigger", { signal: controller.signal }).catch(e => e.name);
+    try {
+      await hit.promise;
+      controller.abort();
+      expect(await req).toBe("AbortError");
+      await Bun.sleep(100);
+      expect((await triggerAcmeFlow()).status).toBe("started");
+    } finally {
+      gate.resolve();
+    }
+  }, 12000);
+
+  // Only signal direct children of this test's isolated nginx master. On
+  // Linux procfs lets us verify both parentage and the precise executable.
+  test.skipIf(process.platform !== "linux")("a dead worker does not hold the directory claim for five minutes", async () => {
+    await restartAcmeEnvironment();
+    await triggerAcmeFlow();
+    const original = acmeMock.handleRequest.bind(acmeMock);
+    const gate = Promise.withResolvers();
+    const hit = Promise.withResolvers();
+    acmeMock.handleRequest = async req => {
+      acmeMock.handleRequest = original;
+      hit.resolve();
+      await gate.promise;
+      return original(req);
+    };
+    // A browser may transparently replay a dropped GET. Use a POST here.
+    const pending = fetchClose(TEST_URL + "/.well-known/acme-trigger", { method: "POST" }).catch(() => null);
+    try {
+      await hit.promise;
+      const master = Number(readFileSync("tests/acme/runtime/logs/nginx.pid", "utf8"));
+      const bin = realpathSync("./zig-out/bin/nginz");
+      expect(realpathSync(`/proc/${master}/exe`)).toBe(bin);
+      const workers = readFileSync(`/proc/${master}/task/${master}/children`, "utf8").trim().split(/\s+/).map(Number);
+      expect(workers).toHaveLength(2);
+      for (const pid of workers) {
+        expect(pid).toBeGreaterThan(1);
+        expect(realpathSync(`/proc/${pid}/exe`)).toBe(bin);
+        process.kill(pid, "SIGKILL");
+      }
+      await pending;
+      await Bun.sleep(250);
+      const res = await fetchClose(TEST_URL + "/.well-known/acme-trigger");
+      expect(res.headers.get("x-acme-step")).toBe("need_directory");
+      expect((await res.json()).status).toBe("started");
+      const next = await fetchClose(TEST_URL + "/.well-known/acme-trigger");
+      expect(next.headers.get("x-acme-step")).toBe("need_nonce");
+    } finally {
+      gate.resolve();
+    }
+  }, 12000);
 
   describe("shared session capacity and reload", () => {
     test("rejects the seventeenth domain and preserves all live sessions across graceful reload", async () => {

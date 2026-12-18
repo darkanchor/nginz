@@ -187,8 +187,9 @@ function stopContainer(name) {
   }
 }
 
-function triggerAcmeFlow() {
-  return fetchClose(`${TEST_URL}/.well-known/acme-trigger`, {
+function triggerAcmeFlow(renew = false) {
+  return fetchClose(`${TEST_URL}/.well-known/acme-trigger${renew ? "?renew=1" : ""}`, {
+    method: renew ? "POST" : "GET",
     headers: { Connection: "close" },
   }).then(async (res) => {
     const body = await res.text();
@@ -361,6 +362,26 @@ describe("acme module live Pebble integration", () => {
     expect(existsSync(keyPath)).toBe(true);
 
     expect(issuedArtifactsReady({ accountKeyPath, certPath, keyPath })).toBe(true);
+
+    const before = readFileSync(certPath, "utf8");
+    const account = readFileSync(accountKeyPath, "utf8");
+    const key = readFileSync(keyPath, "utf8");
+    expect((await triggerAcmeFlow()).status).toBe("complete");
+    expect((await triggerAcmeFlow(true)).status).toBe("initialized");
+    expect(readFileSync(certPath, "utf8")).toBe(before);
+    expect((await triggerAcmeFlow(true)).status).toBe("error");
+    // Do not short-circuit on existing artifacts during renewal.
+    let renewed;
+    for (let i = 0; i < 48; i++) {
+      renewed = await triggerAcmeFlow();
+      if (renewed.status === "complete" || renewed.status === "error") break;
+      await Bun.sleep(120);
+    }
+    expect(renewed.status).toBe("complete");
+    expect(issuedArtifactsReady({ accountKeyPath, certPath, keyPath })).toBe(true);
+    expect(readFileSync(certPath, "utf8")).not.toBe(before);
+    expect(readFileSync(accountKeyPath, "utf8")).toBe(account);
+    expect(readFileSync(keyPath, "utf8")).toBe(key);
 
     const errorLog = readRunnerLog(join(process.cwd(), "tests", MODULE, "runtime", "logs", "error.log"));
     expect(errorLog).not.toContain("header already sent");

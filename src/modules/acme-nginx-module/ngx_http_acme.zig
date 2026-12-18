@@ -1723,6 +1723,7 @@ pub const AcmeHttpRequest = struct {
 pub const acme_main_conf = extern struct {
     enabled: ngx_flag_t,
     allow_insecure_http: ngx_flag_t,
+    allow_renewal: ngx_flag_t,
     directory_url: ngx_str_t,
     trusted_certificate: ngx_str_t,
     account_email: ngx_str_t,
@@ -1761,6 +1762,7 @@ const acme_challenge_entry = extern struct {
 
 const acme_session_entry = extern struct {
     owner: u64,
+    worker_pid: c_int,
     busy_until: ngx_msec_t,
     retry_at: ngx_msec_t,
     resume_after_nonce: u32,
@@ -1995,13 +1997,23 @@ fn find_session_entry(store: *acme_store, domain: []const u8) ?*acme_session_ent
 
 // Sessions live in the shared zone for the cycle, including graceful reloads.
 // Only the owner may commit a step or release it on request-pool cleanup.
+extern var ngx_pid: c_int;
+
 const TriggerClaim = struct {
+    account: ?*AcmeAccountKey = null,
+    domain_key: ?*AcmeDomainKey = null,
     session: *acme_session_entry,
     pool: [*c]core.ngx_slab_pool_t,
     owner: u64,
 
     fn release(data: ?*anyopaque) callconv(.c) void {
         const claim: *TriggerClaim = @ptrCast(@alignCast(data orelse return));
+        if (claim.account) |key| key.deinit();
+        if (claim.domain_key) |key| key.deinit();
+        claim.finish();
+    }
+
+    fn finish(claim: *TriggerClaim) void {
         shm.ngx_shmtx_lock(&claim.pool.*.mutex);
         defer shm.ngx_shmtx_unlock(&claim.pool.*.mutex);
         if (claim.owner == claim.session.owner) claim.session.busy_until = 0;
@@ -2126,6 +2138,8 @@ fn save_client_to_session(entry: *acme_session_entry, client: *const AcmeClient)
 }
 
 fn initialize_session_for_domain(entry: *acme_session_entry, mcf: *acme_main_conf, domain: ngx_str_t) !void {
+    entry.*.retry_at = 0;
+    entry.*.resume_after_nonce = 0;
     entry.*.state = @backingInt(AcmeState.need_directory);
     entry.*.current_auth_index = 0;
     entry.*.authorization_count = 0;
@@ -2160,9 +2174,16 @@ fn load_or_create_account_key(pool: [*c]ngx_pool_t, storage: *AcmeStorage) !Acme
     }
 
     var key = try AcmeAccountKey.generate(pool);
+    var won = false;
+    defer if (!won) key.deinit();
     const pem = try key.toPem(pool);
-    try storage.saveAccountKey(ngx_str_slice(pem));
-    return key;
+    var path: [512]u8 = undefined;
+    won = try file.createFileAtomic(try storage.accountKeyPath(&path), ngx_str_slice(pem), 0o600);
+    if (won) return key;
+
+    // Another domain published its complete key first. Sign with that key.
+    var key_buf: [8192]u8 = undefined;
+    return AcmeAccountKey.loadFromPem(ngx_string(try storage.loadAccountKey(&key_buf)), pool);
 }
 
 fn load_domain_key_if_present(storage: *AcmeStorage, domain: []const u8) !?AcmeDomainKey {
@@ -2181,6 +2202,7 @@ fn create_main_conf(cf: [*c]ngx_conf_t) callconv(.c) ?*anyopaque {
     const p = core.ngz_pcalloc_c(acme_main_conf, cf.*.pool) orelse return null;
     p.*.enabled = conf.NGX_CONF_UNSET;
     p.*.allow_insecure_http = conf.NGX_CONF_UNSET;
+    p.*.allow_renewal = conf.NGX_CONF_UNSET;
     p.*.renew_before_days = conf.NGX_CONF_UNSET_UINT;
     init_upstream_conf(&p.*.ups);
     return p;
@@ -2192,6 +2214,7 @@ fn init_main_conf(cf: [*c]ngx_conf_t, c: ?*anyopaque) callconv(.c) [*c]u8 {
     if (mcf.*.enabled == conf.NGX_CONF_UNSET) {
         mcf.*.enabled = 0;
     }
+    if (mcf.*.allow_renewal == conf.NGX_CONF_UNSET) mcf.*.allow_renewal = 0;
     if (mcf.*.allow_insecure_http == conf.NGX_CONF_UNSET) mcf.*.allow_insecure_http = 0;
 
     if (mcf.*.renew_before_days == conf.NGX_CONF_UNSET_UINT) {
@@ -2428,6 +2451,7 @@ const acme_request_context = extern struct {
 
     // Response parsing
     status: http.ngx_http_status_t,
+    frame: *http.fetch.Frame,
     response_body: ngx_str_t,
     response_nonce: ngx_str_t,
     response_location: ngx_str_t,
@@ -2639,46 +2663,8 @@ fn ngx_http_acme_upstream_process_header(r: [*c]ngx_http_request_t) callconv(.c)
         }
 
         if (rc == http.NGX_HTTP_PARSE_HEADER_DONE) {
-            const body_len = @intFromPtr(u.*.buffer.last) - @intFromPtr(u.*.buffer.pos);
-            if (body_len > 0) {
-                const body_copy = core.castPtr(u8, core.ngx_pnalloc(r.*.pool, body_len)) orelse return NGX_ERROR;
-                @memcpy(body_copy[0..body_len], core.slicify(u8, u.*.buffer.pos, body_len));
-                rctx.response_body = ngx_str_t{ .len = body_len, .data = body_copy };
-            } else {
-                rctx.response_body = ngx_null_str;
-            }
-
-            const body_slice = if (rctx.response_body.data != core.nullptr(u8) and rctx.response_body.len > 0)
-                core.slicify(u8, rctx.response_body.data, rctx.response_body.len)
-            else
-                &.{};
-
-            const transient = rctx.status.code == 429 or rctx.status.code >= 500;
-            if (transient) {
-                rctx.retry_seconds = @max(1, rctx.retry_seconds);
-                trigger_delay(r, rctx.retry_seconds);
-            } else {
-                rctx.retry_seconds = 0;
-            }
-            const local_response = (if (transient)
-                build_acme_status_json(r.*.pool, "retry", "Temporary ACME failure, retry this step")
-            else if (rctx.status.code >= 400)
-                build_acme_upstream_error_json(r.*.pool, @intCast(rctx.status.code), body_slice)
-            else
-                challenge_progress_message(r.*.pool, rctx.getClient()) orelse build_acme_status_json(r.*.pool, "started", "ACME step completed, call trigger again to continue")) orelse return NGX_ERROR;
-
-            u.*.buffer.pos = local_response.data;
-            u.*.buffer.last = local_response.data + local_response.len;
-            u.*.headers_in.status_n = 200;
-            u.*.headers_in.content_length_n = @intCast(local_response.len);
-            u.*.length = 0;
-
-            r.*.headers_out.status = 200;
-            r.*.headers_out.content_type = ngx_string("application/json");
-            r.*.headers_out.content_type_len = 16;
-            r.*.headers_out.content_type_lowcase = null;
-
-            return NGX_OK;
+            u.*.process_header = processAcmeBody;
+            return processAcmeBody(r);
         }
 
         if (rc == NGX_AGAIN) {
@@ -2687,6 +2673,69 @@ fn ngx_http_acme_upstream_process_header(r: [*c]ngx_http_request_t) callconv(.c)
 
         return NGX_ERROR;
     }
+}
+
+// nginx retries process_header on each read. A nonce HEAD may advertise
+// the size of the corresponding GET but never carries that response body.
+fn processAcmeBody(r: [*c]ngx_http_request_t) callconv(.c) ngx_int_t {
+    const rctx = core.castPtr(acme_request_context, r.*.ctx[ngx_http_acme_module.ctx_index]) orelse return NGX_ERROR;
+    const u = r.*.upstream;
+    const b = &u.*.buffer;
+    if (rctx.*.getClient().state != .need_nonce) {
+        const wire = b.start[0..core.ngz_len(b.start, b.last)];
+        const response = rctx.*.frame.feed(wire, false, u.*.conf.*.buffer_size, false) catch return NGX_ERROR;
+        if (response) |res| {
+            rctx.*.response_body = ngx_string(res.body);
+        } else if (rctx.*.frame.length == null and !rctx.*.frame.chunked) {
+            // For a legacy close-delimited CA wait for a whole JSON object
+            // or PEM certificate before committing the step.
+            const body = b.pos[0..core.ngz_len(b.pos, b.last)];
+            if (std.mem.indexOf(u8, body, "-----END CERTIFICATE-----") == null) {
+                const trimmed = std.mem.trimEnd(u8, body, " \n\r\t");
+                if (trimmed.len == 0 or trimmed[trimmed.len - 1] != '}') return NGX_AGAIN;
+                var cj = ngx.cjson.CJSON.init(r.*.pool);
+                _ = cj.decodeStrict(ngx_string(body)) catch return NGX_AGAIN;
+            }
+            rctx.*.response_body = ngx_string(body);
+        } else return NGX_AGAIN;
+        if (rctx.*.response_body.len > 0) rctx.*.response_body = pool_string_from_slice(r.*.pool, ngx_str_slice(rctx.*.response_body)) orelse return NGX_ERROR;
+    }
+
+    const body_slice = if (rctx.*.response_body.data != core.nullptr(u8) and rctx.*.response_body.len > 0)
+        core.slicify(u8, rctx.*.response_body.data, rctx.*.response_body.len)
+    else
+        &.{};
+
+    const transient = rctx.*.status.code == 429 or rctx.*.status.code >= 500;
+    if (transient) {
+        rctx.*.retry_seconds = @max(1, rctx.*.retry_seconds);
+        trigger_delay(r, rctx.*.retry_seconds);
+    } else {
+        rctx.*.retry_seconds = 0;
+    }
+    const local_response = (if (transient)
+        build_acme_status_json(r.*.pool, "retry", "Temporary ACME failure, retry this step")
+    else if (rctx.*.status.code >= 400)
+        build_acme_upstream_error_json(r.*.pool, @intCast(rctx.*.status.code), body_slice)
+    else
+        challenge_progress_message(r.*.pool, rctx.*.getClient()) orelse build_acme_status_json(r.*.pool, "started", "ACME step completed, call trigger again to continue")) orelse return NGX_ERROR;
+
+    // A client can immediately send the next trigger on another worker.
+    // Commit the complete response and release ownership before writing.
+    commitStep(r, rctx);
+    rctx.*.claim.finish();
+    u.*.buffer.pos = local_response.data;
+    u.*.buffer.last = local_response.data + local_response.len;
+    u.*.headers_in.status_n = 200;
+    u.*.headers_in.content_length_n = @intCast(local_response.len);
+    u.*.length = 0;
+
+    r.*.headers_out.status = 200;
+    r.*.headers_out.content_type = ngx_string("application/json");
+    r.*.headers_out.content_type_len = 16;
+    r.*.headers_out.content_type_lowcase = null;
+
+    return NGX_OK;
 }
 
 /// Initialize input filter
@@ -2736,18 +2785,13 @@ fn ngx_http_acme_upstream_input_filter(ctx: ?*anyopaque, bytes: isize) callconv(
     return NGX_OK;
 }
 
-/// Finalize upstream request
-fn ngx_http_acme_upstream_finalize_request(r: [*c]ngx_http_request_t, rc: ngx_int_t) callconv(.c) void {
-    const rctx_c = core.castPtr(acme_request_context, r.*.ctx[ngx_http_acme_module.ctx_index]) orelse return;
-    const rctx: *acme_request_context = @ptrCast(rctx_c);
+// nginx requires a finalize callback even for an aborted upstream.
+// Incomplete requests release their claim via pool cleanup only.
+fn ngx_http_acme_upstream_finalize_request(_: [*c]ngx_http_request_t, _: ngx_int_t) callconv(.c) void {}
+
+fn commitStep(r: [*c]ngx_http_request_t, rctx: *acme_request_context) void {
     const acme_client = rctx.getClient();
     const client_pool = acme_client.pool;
-
-    if (rc != NGX_OK and rc != NGX_DONE) {
-        acme_client.setDebug("finalize rc={d}", .{rc});
-        acme_client.state = .err;
-        return;
-    }
 
     const claim = rctx.claim;
     const session = claim.session;
@@ -3056,6 +3100,10 @@ export fn ngx_http_acme_trigger_handler(r: [*c]ngx_http_request_t) callconv(.c) 
         return NGX_DECLINED;
     }
 
+    const renew = std.mem.eql(u8, ngx_str_slice(r.*.args), "renew=1");
+    if (renew and mcf.*.allow_renewal != 1) return http.NGX_HTTP_FORBIDDEN;
+    if (renew and r.*.method != http.NGX_HTTP_POST) return 405;
+    if (renew and http.ngx_http_discard_request_body(r) != NGX_OK) return NGX_ERROR;
     const claim = core.ngz_pcalloc(TriggerClaim, r.*.pool) orelse return http.NGX_HTTP_INTERNAL_SERVER_ERROR;
     const cleanup = core.ngx_pool_cleanup_add(r.*.pool, 0) orelse return http.NGX_HTTP_INTERNAL_SERVER_ERROR;
     const domain_slice = ngx_str_slice(scf.*.domain);
@@ -3066,12 +3114,19 @@ export fn ngx_http_acme_trigger_handler(r: [*c]ngx_http_request_t) callconv(.c) 
         shm.ngx_shmtx_unlock(&sp.*.mutex);
         return send_acme_status_code_and_finalize(r, http.NGX_HTTP_SERVICE_UNAVAILABLE, "error", "Shared ACME store unavailable");
     };
-    const session = get_or_create_session_entry(shared_store, domain_slice) orelse {
+    const session = (if (renew) find_session_entry(shared_store, domain_slice) else get_or_create_session_entry(shared_store, domain_slice)) orelse {
         shm.ngx_shmtx_unlock(&sp.*.mutex);
+        if (renew) return send_acme_status_code_and_finalize(r, 409, "error", "Renewal requires a completed session");
         return send_acme_status_code_and_finalize(r, http.NGX_HTTP_SERVICE_UNAVAILABLE, "error", "Shared ACME session store full");
     };
 
     const now = ngx_current_msec;
+    // Only ESRCH proves death. EPERM and PID reuse retain the lease.
+    if (session.busy_until > now and session.worker_pid > 0 and session.worker_pid != ngx_pid and
+        std.c.kill(session.worker_pid, @fromBackingInt(@intCast(0))) != 0 and std.c._errno().* == @backingInt(std.c.E.SRCH))
+    {
+        session.busy_until = 0;
+    }
     if (session.busy_until > now or session.retry_at > now) {
         const state: AcmeState = @fromBackingInt(@intCast(session.state));
         const busy = session.busy_until > now;
@@ -3083,7 +3138,11 @@ export fn ngx_http_acme_trigger_handler(r: [*c]ngx_http_request_t) callconv(.c) 
         return send_acme_status_and_finalize(r, "retry", "Waiting to retry this step");
     }
 
-    const was_initialized = session.*.directory_url_len > 0 or session.*.state != @backingInt(AcmeState.idle);
+    if (renew and session.state != @backingInt(AcmeState.complete)) {
+        shm.ngx_shmtx_unlock(&sp.*.mutex);
+        return send_acme_status_code_and_finalize(r, 409, "error", "Renewal requires a completed session");
+    }
+    const was_initialized = !renew and (session.*.directory_url_len > 0 or session.*.state != @backingInt(AcmeState.idle));
     if (!was_initialized) {
         initialize_session_for_domain(session, mcf, scf.*.domain) catch {
             shm.ngx_shmtx_unlock(&sp.*.mutex);
@@ -3100,6 +3159,7 @@ export fn ngx_http_acme_trigger_handler(r: [*c]ngx_http_request_t) callconv(.c) 
     // Recover from a dead worker after five minutes. Never hold the slab
     // mutex during file I/O, key generation, network I/O or HTTP output.
     session.owner +%= 1;
+    session.worker_pid = ngx_pid;
     session.busy_until = now + 300_000;
     claim.* = .{ .pool = sp, .session = session, .owner = session.owner };
     cleanup.*.data = claim;
@@ -3122,7 +3182,9 @@ export fn ngx_http_acme_trigger_handler(r: [*c]ngx_http_request_t) callconv(.c) 
         return send_acme_status_and_finalize(r, "error", "Failed to load account key");
     };
 
+    claim.account = account_key_ptr;
     if (!was_initialized) {
+        claim.finish();
         return send_acme_status_and_finalize(r, "initialized", "ACME client initialized, call again to start flow");
     }
 
@@ -3141,11 +3203,13 @@ export fn ngx_http_acme_trigger_handler(r: [*c]ngx_http_request_t) callconv(.c) 
             return send_acme_status_and_finalize(r, "error", "Failed to allocate domain key");
         };
         domain_key_ptr.?.* = dk;
+        claim.domain_key = domain_key_ptr;
         client.setDomainKey(domain_key_ptr.?);
     }
 
     // Check current state and respond appropriately
     if (client.state == .complete) {
+        claim.finish();
         return send_acme_status_and_finalize(r, "complete", "Certificate obtained successfully");
     }
 
@@ -3172,6 +3236,7 @@ export fn ngx_http_acme_trigger_handler(r: [*c]ngx_http_request_t) callconv(.c) 
         domain_key_ptr.?.* = AcmeDomainKey.generate(r.*.pool) catch {
             return send_acme_status_and_finalize(r, "error", "Failed to generate domain key");
         };
+        claim.domain_key = domain_key_ptr;
         const pem = domain_key_ptr.?.toPem(r.*.pool) catch {
             return send_acme_status_and_finalize(r, "error", "Failed to export domain key");
         };
@@ -3194,6 +3259,7 @@ export fn ngx_http_acme_trigger_handler(r: [*c]ngx_http_request_t) callconv(.c) 
         .storage = @ptrCast(storage_ptr),
         .previous_challenge_token = previous_token,
         .status = std.mem.zeroes(http.ngx_http_status_t),
+        .frame = core.ngz_pcalloc(http.fetch.Frame, r.*.pool) orelse return NGX_ERROR,
         .response_body = ngx_null_str,
         .response_nonce = ngx_null_str,
         .response_location = ngx_null_str,
@@ -3201,6 +3267,7 @@ export fn ngx_http_acme_trigger_handler(r: [*c]ngx_http_request_t) callconv(.c) 
         .domain = scf.*.domain,
     };
 
+    rctx.frame.* = .{};
     r.*.ctx[ngx_http_acme_module.ctx_index] = rctx;
 
     // Create upstream and initiate request
@@ -3314,6 +3381,14 @@ export const ngx_http_acme_module_ctx = ngx_http_module_t{
 };
 
 export const ngx_http_acme_commands = [_]ngx_command_t{
+    ngx_command_t{
+        .name = ngx_string("acme_allow_renewal"),
+        .type = conf.NGX_HTTP_MAIN_CONF | conf.NGX_CONF_FLAG,
+        .set = conf.ngx_conf_set_flag_slot,
+        .conf = conf.NGX_HTTP_MAIN_CONF_OFFSET,
+        .offset = @offsetOf(acme_main_conf, "allow_renewal"),
+        .post = null,
+    },
     ngx_command_t{
         .name = ngx_string("acme"),
         .type = conf.NGX_HTTP_MAIN_CONF | conf.NGX_CONF_FLAG,

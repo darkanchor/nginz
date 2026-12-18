@@ -49,6 +49,16 @@ pub fn createDirPath(path: []const u8) !void {
 /// Replace a file only after a complete write. Each writer owns a unique temp
 /// file, so concurrent nginx workers cannot truncate or rename each other's data.
 pub fn writeFileAtomic(path: []const u8, contents: []const u8, mode: c.mode_t) !void {
+    _ = try publish(path, contents, mode, true);
+}
+
+/// Publish a complete file only if the path is still absent. Concurrent
+/// creators see one winner and can immediately open the winning bytes.
+pub fn createFileAtomic(path: []const u8, contents: []const u8, mode: c.mode_t) !bool {
+    return publish(path, contents, mode, false);
+}
+
+fn publish(path: []const u8, contents: []const u8, mode: c.mode_t, replace: bool) !bool {
     var path_storage: [4096]u8 = undefined;
     const final = try pathZ(path, &path_storage);
     var temp_storage: [4096]u8 = undefined;
@@ -73,7 +83,13 @@ pub fn writeFileAtomic(path: []const u8, contents: []const u8, mode: c.mode_t) !
     }
     opened = false;
     if (c.close(fd) != 0) return error.CloseFailed;
+    if (!replace) {
+        if (c.link(temp.ptr, final.ptr) == 0) return true;
+        if (c._errno().* == @backingInt(c.E.EXIST)) return false;
+        return error.LinkFailed;
+    }
     if (c.rename(temp.ptr, final.ptr) != 0) return error.RenameFailed;
+    return true;
 }
 
 pub fn readFile(path: []const u8, output: []u8) ![]u8 {

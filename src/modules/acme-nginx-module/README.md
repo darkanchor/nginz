@@ -1,6 +1,6 @@
 ## ACME/Let's Encrypt Module
 
-Automatic SSL certificate provisioning and renewal using the ACME protocol (RFC 8555).
+Trigger-driven HTTP-01 certificate issuance and opt-in renewal using ACME (RFC 8555).
 
 ### Status
 
@@ -53,10 +53,30 @@ Automatic SSL certificate provisioning and renewal using the ACME protocol (RFC 
 
 #### Scheduling
 
-Call the trigger repeatedly for initial issuance. A completed session keeps
-returning `complete`. This module has no automatic renewal timer. Monitor
-certificate expiry independently and plan renewal before the current
-certificate expires.
+A completed session returns `complete` on ordinary triggers. To start
+another order, enable `acme_allow_renewal on;` in `http` and have the
+trusted scheduler send a single `POST /.well-known/acme-trigger?renew=1`.
+The response is `initialized`. Continue with ordinary trigger requests.
+The current certificate stays in place until the replacement arrives.
+The account and domain keys are reused. The scheduler still monitors
+expiry and reloads nginx after checking the new files.
+
+The renewal request returns 403 when disabled, 405 for a non-POST method
+when enabled, and 409 if there is no completed session. An overlapping
+trigger can return `busy` or `retry`. Keep this endpoint restricted to
+the scheduler. There is no automatic renewal timer.
+
+```nginx
+# In http, only with a restricted trigger
+acme_allow_renewal on;
+```
+
+A worker reads the complete length-delimited or chunked CA reply before
+advancing a step. Disconnected clients release unfinished claims. A confirmed
+dead worker's lease can be reclaimed immediately. Otherwise the five-minute
+fallback applies. Account creation publishes a complete file without
+overwriting a concurrent winner. A lost response after a remote side effect
+may require reconciliation with the CA before retrying an order.
 
 #### Current Design Notes
 
