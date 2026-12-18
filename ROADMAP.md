@@ -290,6 +290,28 @@ A confirmed regression in any module takes precedence over the queue.
     [request ID](tests/requestid/requestid.test.js) boundaries and UUID4
     fallback. POST and SSI behavior remain covered.
 
+### Priority 1–3 verification · 2026-12-18
+
+All twelve entries above are closed. The scoped deferrals in entries 4,
+5, 6 and 11 remain separate decisions.
+
+- `zig build test` passed 113 build steps and 348 tests. The final
+  `WECHAT_NOTIFY_BENCHMARK=1 bun test --timeout 20000` run passed all
+  1,690 tests across 73 files, including the native nftables fixture.
+  `44e3eb4` checks TLS recovery and removal separately and waits for
+  log-phase counters to reach exact deltas without repeating traffic.
+- The productize local build used nginz `6faf323`, nginz-token `9862099`
+  and nginz-productize `39bbdaf` with Zig 0.17.1. A temporary script
+  copy used local Docker without sudo, served only the Git mirrors on
+  loopback and deferred build arguments to share compiled layers.
+  Changes after `6faf323` are tests and documentation only.
+- All six local Debian and Alpine images passed `nginx -t`, 52 productize
+  smoke tests each and the packaged policy, local alias and HEAD checks.
+  The standard images omit nftset. Use the Linux source build for it.
+- Website `aa59d9b` passed strict module validation, 38 tests, 54
+  configuration examples and 2,070 internal links. Cloudflare Pages
+  deployment `09d6bfc7` serves the updated static site.
+
 ### Earlier notes resolved during review
 
 - Dynamic upstreams already have nonblocking Consul refresh, journal
