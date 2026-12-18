@@ -179,3 +179,13 @@ to multiple policies, or none. A cached canary decision counts once.
 Counters are shared across workers, survive graceful reload and stop
 advancing while disabled. Request keys, paths and route names are never
 labels on these series.
+
+The exporting module and the policies must run in the same nginx
+instance. A build without the Prometheus module continues to apply
+its policies without collecting these counters.
+
+To verify separately compiled module objects in a local release image, run
+`bun tests/prometheus/packaged-policy.mjs darkanchor/nginz:1.30` from the
+repository root. The test checks seven real decisions in each module.
+A wrapper-local callback passed monolithic tests but left the packaged
+counters at zero. The exporter now owns a single optional callback.

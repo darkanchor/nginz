@@ -15,7 +15,7 @@ const expectEqual = std.testing.expectEqual;
 
 // Optional sink installed at configuration time. Modules can run without
 // the exporter. No request pointers or unbounded label values cross this API.
-pub const PolicyOutcome = enum {
+pub const PolicyOutcome = enum(u32) {
     canary_stable,
     canary_selected,
     breaker_allowed,
@@ -29,10 +29,24 @@ pub const PolicyOutcome = enum {
     ratelimit_capacity,
 };
 
-pub var policy_outcome_handler: ?*const fn (PolicyOutcome) void = null;
+pub const PolicyHandler = ?*const fn (PolicyOutcome) callconv(.c) void;
 
 pub inline fn recordPolicyOutcome(outcome: PolicyOutcome) void {
-    if (policy_outcome_handler) |record| record(outcome);
+    // Package builds compile every module as its own object. A Zig global
+    // in this wrapper would be private to each one. Only Prometheus owns
+    // the exported slot, and it can be absent in a standalone build.
+    // Individual Zig test executables do not link the exporter. The
+    // native test linker also rejects unresolved weak data references.
+    if (@import("builtin").is_test) return;
+    var address = @extern(?*const PolicyHandler, .{
+        .name = "ngz_prometheus_policy_handler",
+        .linkage = .weak,
+    });
+    // Zig 0.17 folds a direct null check on an extern address, including
+    // weak symbols. Read the relocated address before dereferencing it.
+    const link: *const volatile ?*const PolicyHandler = &address;
+    const slot = link.* orelse return;
+    if (slot.*) |record| record(outcome);
 }
 
 pub const ngx_http_cache_t = ngx.ngx_http_cache_t;

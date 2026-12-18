@@ -297,7 +297,9 @@ fn formatU64(buf: []u8, value: u64) []const u8 {
     return buf[0..len];
 }
 
-fn recordOutcome(outcome: http.PolicyOutcome) void {
+export var ngz_prometheus_policy_handler: http.PolicyHandler = null;
+
+fn recordOutcome(outcome: http.PolicyOutcome) callconv(.c) void {
     const store = getMetricsStore() orelse return;
     incrementCounter(&store.*.outcomes[@backingInt(outcome)], 1);
 }
@@ -569,7 +571,7 @@ fn postconfiguration(cf: [*c]ngx_conf_t) callconv(.c) ngx_int_t {
     zone.*.init = ngx_http_prometheus_zone_init;
     ngx_http_prometheus_zone = zone;
     const main = core.castPtr(Routes, conf.ngx_http_conf_get_module_main_conf(cf, &ngx_http_prometheus_module)) orelse return NGX_ERROR;
-    http.policy_outcome_handler = if (main.*.outcomes == 1) recordOutcome else null;
+    ngz_prometheus_policy_handler = if (main.*.outcomes == 1) recordOutcome else null;
 
     var vs = [_]http.ngx_http_variable_t{
         http.ngx_http_variable_t{ .name = ngx_string("prometheus_requests_total"), .set_handler = null, .get_handler = ngx_http_prometheus_variable, .data = PROMETHEUS_VAR_REQUESTS_TOTAL, .flags = http.NGX_HTTP_VAR_NOCACHEABLE, .index = 0 },
