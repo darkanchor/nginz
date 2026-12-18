@@ -1321,7 +1321,8 @@ describe("managed round robin with nginx's default keepalive", () => {
     expect(await checkBothWorkers(proxy, "replacement")).toEqual(original);
     await reloadNginz();
     const next = await checkBothWorkers(proxy, "replacement", original);
-    expect(await checkBothWorkers(proxy, "replacement")).toEqual(next);
+    // A retiring worker can still answer while both new workers are already serving.
+    expect(await checkBothWorkers(proxy, "replacement", original)).toEqual(next);
     expect(readFileSync(`${runtime}/logs/error.log`, "utf8")).not.toContain("exited on signal");
   });
 });

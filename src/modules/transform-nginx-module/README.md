@@ -38,6 +38,8 @@ This maps the example below to `{"firstName":"Alice","count":2}`.
 Selected subtrees include all descendants. Projection accepts only plain
 `application/json` with a known length. Other media types, content encoding,
 unknown or excessive length, or a limit below two bytes return an empty 502.
+For local nginx error pages such as an access denial or rate-limit rejection,
+projection drops the HTML body and preserves the status and `Retry-After`.
 The filter consumes memory and file buffers, including subrequest chains.
 It removes source validators and checks the encoded size before allocation.
 Strict parsing rejects duplicate keys and trailing data. JSON types, escapes,

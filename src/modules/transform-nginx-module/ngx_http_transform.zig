@@ -313,8 +313,13 @@ export fn ngx_http_transform_header_filter(r: [*c]ngx_http_request_t) callconv(.
         }
         if (invalid or length < 0 or @as(usize, @intCast(length)) > lccf.*.response_max_size) {
             ctx.*.rejected = 1;
-            r.*.headers_out.status = http.NGX_HTTP_BAD_GATEWAY;
-            r.*.headers_out.status_line = ngx_str_t{ .len = 0, .data = null };
+            // The nginx special response handler generates HTML for local
+            // policy failures. Drop that body without masking e.g. a 429
+            // and its Retry-After. Keep the legacy extraction contract.
+            if (!projecting or r.*.err_status < 400) {
+                r.*.headers_out.status = http.NGX_HTTP_BAD_GATEWAY;
+                r.*.headers_out.status_line = ngx_str_t{ .len = 0, .data = null };
+            }
             r.*.headers_out.content_length_n = 0;
             if (projecting and encoded != null) {
                 encoded.*.hash = 0;

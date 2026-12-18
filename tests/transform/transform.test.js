@@ -287,6 +287,19 @@ describe("transform_field", () => {
     expect(await exact.json()).toEqual({ data: "x".repeat(117) });
   });
 
+  test("drops nginx error pages without masking 403 or 429 and retry timing", async () => {
+    const first = await fetchClose(TEST_URL + "/project-limited");
+    expect(first.status).toBe(200);
+    expect(await first.json()).toEqual({ allowed: false });
+    const denied = await fetchClose(TEST_URL + "/project-limited");
+    expect(denied.status).toBe(429);
+    expect(Number(denied.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(await denied.text()).toBe("");
+    const forbidden = await fetchClose(TEST_URL + "/project-forbidden");
+    expect(forbidden.status).toBe(403);
+    expect(await forbidden.text()).toBe("");
+  });
+
   test("projects file-backed input and removes source validators", async () => {
     const res = await fetchClose(`${TEST_URL}/project-file`);
     expect(res.status).toBe(200);
