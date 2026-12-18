@@ -9,7 +9,7 @@ A minimal nginx module written in Zig that returns a literal "hello" response wh
 *syntax:* `hello;`  
 *context:* `location`
 
-Enables the hello module handler for the current location. When enabled, any request to this location will receive a response containing the literal string "hello".
+Enables the hello module handler for the current location. GET and POST return the five-byte body `hello`. HEAD returns the same `200 OK`, `Content-Type: text/plain` and `Content-Length: 5` headers without a body.
 
 ### Usage
 
@@ -30,4 +30,6 @@ Visiting `/hello` will return a response with status code 200 and body containin
 
 ### Engineering Audit Verdict (2026-07-12)
 
-**Verdict: PASS WITH LOW-RISK CLEANUP.** This module has no shared memory, asynchronous ownership, or cross-module state. Its request-pool allocations and HEAD handling are straightforward. Before treating the example as a reference implementation, set an explicit content type and content length and remove unused imports; these are protocol/maintenance improvements, not current isolation defects.
+The original handler omitted the content type and size. The 2026-12-18
+update sets both before sending headers. Tests compare GET and HEAD,
+retain POST behavior and check that SSI subrequests still terminate.

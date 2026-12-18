@@ -458,8 +458,12 @@ export fn ngx_http_echoz_header_filter(
             &ngx_http_echoz_filter_module,
         ) catch return NGX_ERROR;
 
-        if (ctx.*.header_set == 0 and lccf.*.headers.inited()) {
-            echoz_header_filter(r, lccf) catch return NGX_ERROR;
+        const wrapped = lccf.*.prepend_filters.inited() or lccf.*.append_filters.inited();
+        if (ctx.*.header_set == 0 and (lccf.*.headers.inited() or wrapped)) {
+            if (lccf.*.headers.inited()) {
+                echoz_header_filter(r, lccf) catch return NGX_ERROR;
+            }
+            // A body-only filter also invalidates the original size on HEAD.
             http.ngx_http_clear_content_length(r);
             http.ngx_http_clear_accept_ranges(r);
             ctx.*.header_set = 1;

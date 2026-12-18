@@ -50,10 +50,15 @@ describe("hello module", () => {
       expect(body).toBe("hello");
     });
 
-    test("returns correct content type (none set)", async () => {
-      const res = await fetchClose(`${TEST_URL}/hello`);
-      expect(res.status).toBe(200);
-      // hello module doesn't set content-type explicitly
+    test("GET and HEAD advertise the same five-byte text representation", async () => {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetchClose(TEST_URL + "/hello", { method });
+        expect(res.status).toBe(200);
+        expect(res.headers.get("content-type")).toBe("text/plain");
+        expect(res.headers.get("content-length")).toBe("5");
+        expect(res.headers.get("transfer-encoding")).toBeNull();
+        expect(await res.text()).toBe(method === "GET" ? "hello" : "");
+      }
     });
 
     test("handles HEAD request", async () => {

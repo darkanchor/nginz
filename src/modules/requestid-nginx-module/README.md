@@ -125,3 +125,10 @@ Generated IDs follow RFC 4122 UUID version 4:
 ### Engineering Audit Verdict (2026-07-12)
 
 **Verdict: S1 FIXED.** UUID generation now propagates entropy failure instead of formatting uninitialized bytes. Incoming IDs are accepted only when 1–128 bytes of visible non-space ASCII; invalid values are discarded and replaced with a checked UUID. Unit bounds/control-character coverage and the focused request-ID suite are green, including oversized/whitespace regeneration.
+
+## Checking IDs on HEAD requests
+
+With `request_id_response on;`, both GET and HEAD echo a valid incoming
+`X-Request-ID`. For example, `client-123` is preserved, while a value
+containing a space or more than 128 bytes produces a fresh UUID4 for
+each request. A HEAD response carries the ID in its headers with no body.

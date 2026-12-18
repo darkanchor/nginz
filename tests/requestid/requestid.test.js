@@ -131,6 +131,28 @@ describe("requestid module", () => {
     });
   });
 
+  test("HEAD preserves GET request-ID policy and response metadata without a body", async () => {
+    for (const id of ["client-123", "a".repeat(128), "a".repeat(129), "unsafe value", undefined]) {
+      const headers = id ? { "X-Request-ID": id } : {};
+      const get = await fetchClose(TEST_URL + "/variable-test", { headers });
+      const head = await fetchClose(TEST_URL + "/variable-test", { method: "HEAD", headers });
+      expect(get.status).toBe(200);
+      expect(head.status).toBe(get.status);
+      const valid = id && id.length <= 128 && !id.includes(" ");
+      const ids = [get, head].map(r => r.headers.get("x-request-id"));
+      if (valid) expect(ids).toEqual([id, id]);
+      else {
+        for (const value of ids) expect(value).toMatch(UUID4_PATTERN);
+        expect(ids[0]).not.toBe(ids[1]);
+      }
+      const text = await get.text();
+      expect(text.trim()).toBe("id:" + ids[0]);
+      expect(head.headers.get("content-type")).toBe(get.headers.get("content-type"));
+      expect(head.headers.get("content-length")).toBe(String(text.length));
+      expect(await head.text()).toBe("");
+    }
+  });
+
   describe("proxy pass", () => {
     test("adds X-Request-ID header when proxying", async () => {
       httpMock.requestLog = [];

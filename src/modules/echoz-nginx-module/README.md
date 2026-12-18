@@ -158,3 +158,12 @@ The module provides two nginx modules in one:
 ### Engineering Audit Verdict (2026-07-12)
 
 **Verdict: S0 FIXED (2026-07-12).** `$echoz_request_body` now checks `request_body`, `bufs`, and `temp_file` in lifetime order before joining in-memory buffers. Focused integration coverage evaluates the variable on a GET before any body read, asserts an empty result, and proves the worker remains available with a follow-up request. Remaining temp-file/subrequest/timer/redirect permutations are regression-depth work rather than an open null-dereference blocker.
+
+## Body filters and HEAD
+
+For example, `echoz_before_body "before|"; echoz_after_body "|after";`
+wraps a four-byte `body` response as `before|body|after`. The filter now
+clears the original content length even without an `echoz_header` or
+`echoz_status` directive. HEAD preserves the status and headers while
+sending no body. Direct echo commands can emit several buffers, so a
+fixed length is not promised.

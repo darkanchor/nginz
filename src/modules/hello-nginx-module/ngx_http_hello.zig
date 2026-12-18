@@ -1,4 +1,3 @@
-const std = @import("std");
 const ngx = @import("ngx");
 
 const core = ngx.core;
@@ -9,10 +8,8 @@ const buf = ngx.buf;
 const NGX_OK = core.NGX_OK;
 const NGX_ERROR = core.NGX_ERROR;
 
-const ngx_str_t = core.ngx_str_t;
 const ngx_int_t = core.ngx_int_t;
 const ngx_conf_t = conf.ngx_conf_t;
-const ngx_buf_t = buf.ngx_buf_t;
 const ngx_chain_t = buf.ngx_chain_t;
 const ngx_command_t = conf.ngx_command_t;
 const ngx_module_t = ngx.module.ngx_module_t;
@@ -73,7 +70,9 @@ export fn ngx_http_hello_handler(
 
     // Set response status and content type
     r.*.headers_out.status = http.NGX_HTTP_OK;
-    http.ngx_http_clear_content_length(r);
+    r.*.headers_out.content_type = ngx_string("text/plain");
+    r.*.headers_out.content_type_len = r.*.headers_out.content_type.len;
+    r.*.headers_out.content_length_n = @intCast(hello_str.len);
     http.ngx_http_clear_accept_ranges(r);
 
     // Send headers

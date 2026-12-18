@@ -64,6 +64,26 @@ describe("echoz module", () => {
       expect(body).toBe("nonewline");
     });
 
+    test("GET and HEAD agree on status and metadata even with body-only filters", async () => {
+      for (const [path, status, body] of [
+        ["/echon", 200, "nonewline"],
+        ["/filtered", 201, "before|body|after"],
+        ["/wrap", 200, "before|body|after"],
+      ]) {
+        const get = await fetchClose(TEST_URL + path);
+        const head = await fetchClose(TEST_URL + path, { method: "HEAD" });
+        expect(get.status).toBe(status);
+        expect(head.status).toBe(status);
+        expect(head.headers.get("content-type")).toBe(get.headers.get("content-type"));
+        for (const res of [get, head]) {
+          expect(res.headers.get("content-length")).toBeNull();
+          expect(res.headers.get("x-echoz")).toBe(path === "/filtered" ? "filtered" : null);
+        }
+        expect(await head.text()).toBe("");
+        expect(await get.text()).toBe(body);
+      }
+    });
+
     test("HEAD request stays bodyless", async () => {
       const res = await fetchClose(`${TEST_URL}/echon`, { method: "HEAD" });
       expect(res.status).toBe(200);
