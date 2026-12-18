@@ -1934,3 +1934,12 @@ measuring that tradeoff; none of these alternatives is enabled by this study.
 Application-specific coexistence experiments and rollout evidence belong to
 the consuming application repositories. The module regression command and
 current behavior are documented above.
+
+## Delayed subrequests
+
+A parent can await several `pgrest` requests in sequence. Each child
+uses its own transaction. Pass an explicit child body, for example
+`{ method: 'POST', body: JSON.stringify({ label: 'item' }) }`, even
+when the parent request was buffered to disk. A disconnect during an
+active transaction can roll it back. Check committed rows before retrying
+a mutation whose response was lost.

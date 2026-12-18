@@ -45,4 +45,14 @@ function detached(r) {
     r.return(202, 'accepted');
 }
 
-export default { mixed, siblings, recover, head, detached };
+async function sequence(r) {
+    var spilled = !!r.variables.request_body_file;
+    var first = await r.subrequest('/db/rpc/context?value=before&delay=0.05', { method: 'GET', body: '' });
+    var write = await r.subrequest('/db/rpc/write', {
+        method: 'POST', body: JSON.stringify({ label: r.args.label, delay: r.args.label === 'cancel' ? 1.25 : 0.05 })
+    });
+    var last = await r.subrequest('/db/rpc/context?value=after&delay=0.05', { method: 'GET', body: '' });
+    r.return(200, JSON.stringify([spilled, first.status, write.status, last.status]));
+}
+
+export default { sequence, mixed, siblings, recover, head, detached };

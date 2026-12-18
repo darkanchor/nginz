@@ -375,3 +375,11 @@ bun test tests/redis/redis.container.test.js
 ### Engineering Audit Verdict (2026-07-12)
 
 **Verdict: S0/S1 CORE FIXED; S2 COPY REDUCED (2026-07-12).** RESP parsing is strictly bounded and the upstream buffer matches the enforced aggregate frame limit. JSON rendering now references bulk, integer, and MGET payload slices directly in the request-owned upstream frame instead of first duplicating each payload into request-pool storage; only the final escaped JSON representation is allocated. The exact-limit and full 67-case focused suite remains green. Larger streaming is a feature/performance extension.
+
+## Counters in request chains
+
+For a counter followed by a database read, await the `INCR` result before
+starting that read. A later disconnect or database rollback leaves the
+completed increment in Redis. Retrying the whole chain can count the
+same action twice. Use a separate application deduplication key if the
+caller needs to retry.

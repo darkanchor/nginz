@@ -303,7 +303,16 @@ async function strlen_refresh(r) {
     }));
 }
 
+async function sequence(r) {
+    var spilled = !!r.variables.request_body_file;
+    var first = await r.subrequest('/_pgrest/api/users?id=eq.71', { method: 'GET', body: '' });
+    var count = await r.subrequest('/_redis/incr/' + r.args.label, { method: 'POST', body: '' });
+    var second = await r.subrequest('/_pgrest/api/users?id=eq.72', { method: 'GET', body: '' });
+    r.return(200, JSON.stringify([spilled, first.status, count.status, second.status]));
+}
+
 export default {
+    sequence,
     redis_write_then_read,
     redis_incr_twice,
     redis_and_pgrest,

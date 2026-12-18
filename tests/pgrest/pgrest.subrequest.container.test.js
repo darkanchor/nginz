@@ -91,6 +91,7 @@ describe.skipIf(Boolean(fixture.skip))('pgrest subrequests with real PostgreSQL'
             server { listen 127.0.0.1:${port};
                 location /db/ { rewrite ^/db/(.*)$ /$1 break; pgrest_pass "${dsn}"; pgrest_schemas fixture;
                     pgrest_pool_size 2; pgrest_pool_queue_size 16; pgrest_pool_acquisition_timeout 3s; }
+                location = /njs/sequence { client_body_in_file_only clean; client_body_buffer_size 1k; js_content fixture.sequence; }
                 location = /njs/mixed { js_content fixture.mixed; }
                 location = /njs/siblings { js_content fixture.siblings; }
                 location = /njs/recover { js_content fixture.recover; }
@@ -153,6 +154,26 @@ describe.skipIf(Boolean(fixture.skip))('pgrest subrequests with real PostgreSQL'
             ]);
         }
         assert.equal(sql('SELECT count(*) FROM fixture.items'), '0');
+    }, 15000);
+
+    test('delayed sequential reads surround exactly one commit and cancelled work rolls back', async () => {
+        const body = { padding: 'q'.repeat(96000) };
+        for (let i = 0; i < 4; i++) {
+            const res = await call('/njs/sequence?label=seq-' + i, { method: 'POST', body, keepAlive: true });
+            assert.deepEqual(res.data, [true, 200, 200, 200]);
+        }
+        assert.equal(sql("SELECT string_agg(label, ',' ORDER BY label) FROM fixture.ledger WHERE label LIKE 'seq-%'"), 'seq-0,seq-1,seq-2,seq-3');
+        const ctrl = new AbortController();
+        const task = fetch('http://127.0.0.1:' + port + '/njs/sequence?label=cancel', {
+            method: 'POST', signal: ctrl.signal, body: JSON.stringify(body),
+            headers: { 'Content-Type': 'application/json', Connection: 'close' },
+        }).catch(e => e.name);
+        await until(() => sql("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND query LIKE '%write%'") === '1', 'write sleeping');
+        ctrl.abort();
+        assert.equal(await task, 'AbortError');
+        await Bun.sleep(1500);
+        assert.equal(sql("SELECT count(*) FROM fixture.ledger WHERE label='cancel'"), '0');
+        assert.equal((await call('/db/rpc/add_them?a=2&b=5')).data, 7);
     }, 15000);
 
     test('parallel sibling subrequests isolate SQL arguments and request context', async () => {

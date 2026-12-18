@@ -138,6 +138,47 @@ describe("njs combo subrequest", () => {
     });
   });
 
+  test("two delayed queries around one Redis increment with spilled bodies and cancellation", async () => {
+    const handler = pgMock.handleQuery.bind(pgMock);
+    const seen = [];
+    let onSecond;
+    pgMock.handleQuery = (socket, sql, ready) => {
+      if (/^WITH pgrst_source.*users/i.test(sql) && /71|72/.test(sql)) {
+        seen.push(sql.includes("71") ? 71 : 72);
+        if (sql.includes("72")) onSecond?.();
+        // Delay the wire queue, including Sync's ReadyForQuery.
+        socket.pgWriteBlocked = true;
+        setTimeout(() => {
+          socket.pgWriteBlocked = false;
+          pgMock.flushWrites(socket);
+        }, 55);
+      }
+      return handler(socket, sql, ready);
+    };
+    const request = (label, signal) => fetch(TEST_URL + "/combo/sequence?label=" + label, {
+      method: "POST", signal, body: "z".repeat(100000), headers: { Connection: "close" },
+    });
+    try {
+      for (let i = 0; i < 5; i++) {
+        const res = await request("delayed-" + i);
+        expect(await res.json()).toEqual([true, 200, 200, 200]);
+        expect(Number(redisMock.getValue("_redis/incr/delayed-" + i))).toBe(1);
+      }
+      const ctrl = new AbortController();
+      const gate = Promise.withResolvers();
+      onSecond = gate.resolve;
+      const pending = request("cancel", ctrl.signal).catch(e => e.name);
+      await gate.promise;
+      ctrl.abort();
+      expect(await pending).toBe("AbortError");
+      await Bun.sleep(180);
+      expect(seen).toEqual(Array.from({ length: 6 }, () => [71, 72]).flat());
+      expect(Number(redisMock.getValue("_redis/incr/cancel"))).toBe(1);
+    } finally {
+      pgMock.handleQuery = handler;
+    }
+  }, 10000);
+
   describe("counter + data", () => {
     test("INCR + PGrest GET", async () => {
       const r1 = await testFetch(`/combo/counter-and-data?ckey=hits-2`);
