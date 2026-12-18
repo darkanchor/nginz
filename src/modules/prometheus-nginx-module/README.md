@@ -79,6 +79,7 @@ Expose the `/metrics` endpoint at this location. Returns metrics in Prometheus t
 
 ```nginx
 http {
+    prometheus_outcomes on;
     server {
         listen 8080;
 
@@ -157,3 +158,24 @@ Current implementation has these limitations:
 ### Engineering Audit Verdict (2026-07-12)
 
 **Verdict: S2 REQUEST-PATH CONTENTION FIXED.** The shared zone is registered and its descriptor refreshed every configuration cycle. Request/status/histogram updates now use independent monotonic atomic additions instead of acquiring the global slab mutex in every request log phase. Scrapes use atomic loads and are intentionally non-transactional: under concurrent traffic, related counters can represent adjacent instants, while every individual counter remains exact and monotonic until normal `u64` wrap. Metrics intentionally aggregate all servers and locations. The two-worker focused suite proves an exact 40-request concurrent delta and remains 23/23 green.
+
+### `prometheus_outcomes`
+
+- **Contexts:** `http`
+- **Default:** `off`
+
+Set `prometheus_outcomes on;` to add eleven fixed counter series to each
+scrape. For example, `nginx_http_policy_decisions_total{module="breaker",outcome="capacity"}`
+counts requests denied because no circuit entry was available.
+
+| Module | Outcomes |
+| --- | --- |
+| `breaker` | `allowed`, `probe`, `open`, `busy`, `capacity` |
+| `canary` | `stable`, `selected` |
+| `ratelimit` | `allowed`, `skipped`, `rejected`, `capacity` |
+
+Each evaluated policy counts its own decision. A request can contribute
+to multiple policies, or none. A cached canary decision counts once.
+Counters are shared across workers, survive graceful reload and stop
+advancing while disabled. Request keys, paths and route names are never
+labels on these series.

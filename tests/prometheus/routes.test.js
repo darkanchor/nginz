@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { startNginz, stopNginz, reloadNginz, cleanupRuntime, TEST_URL } from "../harness.js";
 import { expectInvalidLocation } from "../check-location-config.js";
@@ -75,4 +75,28 @@ http {
 test("route labels reject request variables and duplicate directives", () => {
   expectInvalidLocation("prometheus", "prometheus_route $uri;", "literal route label");
   expectInvalidLocation("prometheus", "prometheus_route a; prometheus_route b;", "duplicate");
+});
+
+test("route count and byte limits apply with policy metrics enabled", () => {
+  const tmp = mkdtempSync(join(import.meta.dir, "labels-"));
+  mkdirSync(join(tmp, "logs"));
+  const file = join(tmp, "nginx.conf");
+  try {
+    const check = (n, setting = "prometheus_outcomes on;") => {
+      const routes = Array.from({ length: n }, (_, i) =>
+        `location /route${i} { prometheus_route ${String(i).padStart(48, "a")}; }`);
+      writeFileSync(file, `error_log stderr notice; pid nginx.pid; events {} http {
+        variables_hash_max_size 2048; variables_hash_bucket_size 128;
+        ${setting} server { listen 8888; ${routes.join("\n")} }
+      }`);
+      return Bun.spawnSync(["./zig-out/bin/nginz", "-t", "-p", tmp, "-c", file]).stderr.toString();
+    };
+    expect(check(32)).toContain("test is successful");
+    expect(check(33)).toContain("exceeds 32 route groups");
+    expect(check(0, "prometheus_outcomes maybe;")).toContain("invalid value");
+    expect(check(0, "prometheus_outcomes off; prometheus_outcomes on;")).toContain("duplicate");
+    expectInvalidLocation("prometheus", "prometheus_route " + "a".repeat(49) + ";", "1 to 48 bytes");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

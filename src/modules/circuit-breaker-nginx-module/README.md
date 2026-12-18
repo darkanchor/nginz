@@ -128,3 +128,11 @@ server {
 ### Engineering Audit Verdict (2026-07-12)
 
 **Verdict: S0/S1 CORE FIXED.** Capacity exhaustion returns no entry instead of aliasing entry zero, and protected requests fail closed when circuit state cannot be allocated; the 64+1 unit regression preserves the first circuit. `$ngz_circuit_admission` identifies capacity rejection per request, while `$ngz_circuit_entries` and `$ngz_circuit_capacity` expose store pressure without changing the shared-memory ABI. Threshold/success/timeout directives reject malformed or zero values. The half-open state admits exactly one recovery probe across workers, preventing a recovery stampede, and an open circuit remains enforced across graceful reload. The focused 18-case suite is green; configurable capacity is a feature follow-up rather than a correctness gap.
+
+## Diagnosing 503 responses
+
+With `prometheus_outcomes on;` in `http`, the `breaker` series separates
+an open circuit (`open`), a probe already in flight (`busy`), and a full
+64-entry table (`capacity`). Log `$ngz_circuit_admission` to identify
+affected requests. A 65th distinct circuit receives 503 without disturbing
+the first 64. Earlier builds could terminate a worker on that lookup.

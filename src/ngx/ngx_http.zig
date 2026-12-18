@@ -13,6 +13,28 @@ const string = nginx.string;
 const module = nginx.module;
 const expectEqual = std.testing.expectEqual;
 
+// Optional sink installed at configuration time. Modules can run without
+// the exporter. No request pointers or unbounded label values cross this API.
+pub const PolicyOutcome = enum {
+    canary_stable,
+    canary_selected,
+    breaker_allowed,
+    breaker_probe,
+    breaker_open,
+    breaker_busy,
+    breaker_capacity,
+    ratelimit_allowed,
+    ratelimit_skipped,
+    ratelimit_rejected,
+    ratelimit_capacity,
+};
+
+pub var policy_outcome_handler: ?*const fn (PolicyOutcome) void = null;
+
+pub inline fn recordPolicyOutcome(outcome: PolicyOutcome) void {
+    if (policy_outcome_handler) |record| record(outcome);
+}
+
 pub const ngx_http_cache_t = ngx.ngx_http_cache_t;
 pub const ngx_http_header_t = ngx.ngx_http_header_t;
 pub const ngx_http_status_t = ngx.ngx_http_status_t;

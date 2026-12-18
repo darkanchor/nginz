@@ -172,7 +172,7 @@ fn findOrCreateCircuit(store: *circuit_store, key: []const u8) ?*SharedCircuitSt
     return null;
 }
 
-fn getCircuitStats(lccf: *circuit_breaker_loc_conf) ?[*c]SharedCircuitStats {
+fn getCircuitStats(lccf: *circuit_breaker_loc_conf) ?*SharedCircuitStats {
     const store_ptr = getCircuitStore() orelse return null;
     const store = core.castPtr(circuit_store, store_ptr) orelse return null;
     const key = core.slicify(u8, lccf.*.circuit_key.data, lccf.*.circuit_key.len);
@@ -314,11 +314,13 @@ fn ngx_http_circuit_breaker_access_handler(r: [*c]ngx_http_request_t) callconv(.
         ctx.*.should_track = 1;
         ctx.*.is_half_open_probe = is_half_open_probe;
         ctx.*.admission = admission_allow;
+        http.recordPolicyOutcome(if (is_half_open_probe == 1) .breaker_probe else .breaker_allowed);
         return NGX_DECLINED;
     }
     ctx.*.should_track = 0;
     ctx.*.is_half_open_probe = 0;
     ctx.*.admission = admission;
+    http.recordPolicyOutcome(if (admission.data == admission_capacity.data) .breaker_capacity else if (admission.data == admission_half_open_busy.data) .breaker_busy else .breaker_open);
     r.*.headers_out.status = http.NGX_HTTP_SERVICE_UNAVAILABLE;
     return http.NGX_HTTP_SERVICE_UNAVAILABLE;
 }

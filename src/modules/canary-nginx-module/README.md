@@ -150,3 +150,11 @@ canary_percentage 50;  # 50/50 split
 ### Engineering Audit Verdict (2026-07-12)
 
 **Verdict: S1 FIXED.** Entropy acquisition is checked and fails predictably to the stable route with an error log. Invalid or out-of-range percentages now fail configuration instead of becoming zero or 100, and explicit `percentage_set` state lets a child `0%` override inherit correctly. The focused 15-case routing suite and a zero-inheritance unit proof are green.
+
+## Measuring a rollout
+
+With `prometheus_outcomes on;` in `http`, compare the `selected` and
+`stable` counters for `module="canary"`. Reading `$ngz_canary` both in
+a backend selection and in the access log reuses one decision. Traffic
+that never evaluates a canary decision contributes to neither series.
+Enabling counters leaves the key hash and cohort assignment unchanged.

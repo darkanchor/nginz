@@ -186,3 +186,11 @@ Because `ratelimit` now runs in the ACCESS phase, it only sees signals from modu
 ### Engineering Audit Verdict (2026-07-12)
 
 **Verdict: S1 CAPACITY/TELEMETRY/RELOAD FIXED; IDENTITY HARDENING COMPLETED IN F07.** At 1,024 simultaneous live windows, a new key is denied rather than evicting another client's enforcement state; expired entries remain reusable. Shared metrics expose occupied entries, rejected new buckets, and safe reclamation. The focused 15-case two-worker suite fills all 1,024 live buckets, proves the 1,025th is rejected, and preserves its counters across graceful reload. F07 adds exact collision resolution and a configurable window.
+
+## Diagnosing 429 responses
+
+Enable `prometheus_outcomes on;` in `http` to distinguish `rejected`
+(an exhausted quota) from `capacity` (no free bucket) in the `ratelimit`
+series. A request bypassed with `ratelimit_skip` increments `skipped`.
+These counters do not change the default one-second window or expose
+client identities.

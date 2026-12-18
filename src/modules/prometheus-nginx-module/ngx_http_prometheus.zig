@@ -49,6 +49,7 @@ const prometheus_metrics_store = extern struct {
     histogram_inf: u64,
     histogram_sum: u64,
     histogram_count: u64,
+    outcomes: [@typeInfo(http.PolicyOutcome).@"enum".field_names.len]u64,
 };
 
 var ngx_http_prometheus_zone: [*c]core.ngx_shm_zone_t = core.nullptr(core.ngx_shm_zone_t);
@@ -61,10 +62,13 @@ const Route = struct {
 const Routes = struct {
     count: usize,
     entries: [32]Route,
+    outcomes: ngx_flag_t,
 };
 
 fn createMain(cf: [*c]ngx_conf_t) callconv(.c) ?*anyopaque {
-    return core.ngz_pcalloc(Routes, cf.*.pool);
+    const main = core.ngz_pcalloc(Routes, cf.*.pool) orelse return null;
+    main.outcomes = conf.NGX_CONF_UNSET;
+    return main;
 }
 
 const prometheus_loc_conf = extern struct {
@@ -293,7 +297,24 @@ fn formatU64(buf: []u8, value: u64) []const u8 {
     return buf[0..len];
 }
 
-// Content handler for /metrics endpoint
+fn recordOutcome(outcome: http.PolicyOutcome) void {
+    const store = getMetricsStore() orelse return;
+    incrementCounter(&store.*.outcomes[@backingInt(outcome)], 1);
+}
+
+fn renderOutcomes(out: []u8) !usize {
+    const store = getMetricsStore() orelse return error.MissingZone;
+    var n = (try std.fmt.bufPrint(out, "\n# TYPE nginx_http_policy_decisions_total counter\n", .{})).len;
+    inline for (@typeInfo(http.PolicyOutcome).@"enum".field_names, 0..) |name, index| {
+        const sep = comptime std.mem.indexOfScalar(u8, name, '_').?;
+        const module = name[0..sep];
+        const outcome = name[sep + 1 ..];
+        const count = loadCounter(&store.*.outcomes[index]);
+        n += (try std.fmt.bufPrint(out[n..], "nginx_http_policy_decisions_total{{module=\"{s}\",outcome=\"{s}\"}} {d}\n", .{ module, outcome, count })).len;
+    }
+    return n;
+}
+
 fn renderRoutes(out: []u8, routes: []const Route) !usize {
     if (routes.len == 0) return 0;
     var n: usize = 0;
@@ -337,7 +358,7 @@ export fn ngx_http_prometheus_handler(
 
     // Allocate a large buffer for metrics output
     const main = core.castPtr(Routes, conf.ngx_http_get_module_main_conf(r, &ngx_http_prometheus_module)) orelse return NGX_ERROR;
-    const max_response_len: usize = 8192 + main.*.count * 4096;
+    const max_response_len: usize = 8192 + main.*.count * 4096 + @as(usize, if (main.*.outcomes == 1) 2048 else 0);
     const buf_mem = core.ngx_pnalloc(r.*.pool, max_response_len) orelse return NGX_ERROR;
     const buf_ptr = core.castPtr(u8, buf_mem) orelse return NGX_ERROR;
     var pos: usize = 0;
@@ -440,6 +461,9 @@ export fn ngx_http_prometheus_handler(
     appendNum(buf_ptr, &pos, snapshot.histogram_count);
     appendStr(buf_ptr, &pos, "\n");
 
+    if (main.*.outcomes == 1) {
+        pos += renderOutcomes(buf_ptr[pos..max_response_len]) catch return NGX_ERROR;
+    }
     pos += renderRoutes(buf_ptr[pos..max_response_len], main.*.entries[0..main.*.count]) catch return NGX_ERROR;
 
     // Set content length
@@ -544,6 +568,8 @@ fn postconfiguration(cf: [*c]ngx_conf_t) callconv(.c) ngx_int_t {
     if (zone == core.nullptr(core.ngx_shm_zone_t)) return NGX_ERROR;
     zone.*.init = ngx_http_prometheus_zone_init;
     ngx_http_prometheus_zone = zone;
+    const main = core.castPtr(Routes, conf.ngx_http_conf_get_module_main_conf(cf, &ngx_http_prometheus_module)) orelse return NGX_ERROR;
+    http.policy_outcome_handler = if (main.*.outcomes == 1) recordOutcome else null;
 
     var vs = [_]http.ngx_http_variable_t{
         http.ngx_http_variable_t{ .name = ngx_string("prometheus_requests_total"), .set_handler = null, .get_handler = ngx_http_prometheus_variable, .data = PROMETHEUS_VAR_REQUESTS_TOTAL, .flags = http.NGX_HTTP_VAR_NOCACHEABLE, .index = 0 },
@@ -598,6 +624,14 @@ export const ngx_http_prometheus_commands = [_]ngx_command_t{
         .set = setRoute,
         .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
         .offset = 0,
+        .post = null,
+    },
+    ngx_command_t{
+        .name = ngx_string("prometheus_outcomes"),
+        .type = conf.NGX_HTTP_MAIN_CONF | conf.NGX_CONF_FLAG,
+        .set = conf.ngx_conf_set_flag_slot,
+        .conf = conf.NGX_HTTP_MAIN_CONF_OFFSET,
+        .offset = @offsetOf(Routes, "outcomes"),
         .post = null,
     },
     conf.ngx_null_command,

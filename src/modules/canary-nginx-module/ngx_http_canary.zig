@@ -143,6 +143,7 @@ fn get_canary_decision(r: [*c]ngx_http_request_t) ?*canary_ctx {
     if (ctx.*.decision_made != 1) {
         ctx.*.is_canary = if (should_route_to_canary(r, lccf)) 1 else 0;
         ctx.*.decision_made = 1;
+        http.recordPolicyOutcome(if (ctx.*.is_canary == 1) .canary_selected else .canary_stable);
     }
 
     return ctx;

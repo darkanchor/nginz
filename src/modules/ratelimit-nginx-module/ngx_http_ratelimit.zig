@@ -538,6 +538,7 @@ fn ngx_http_ratelimit_access_handler(r: [*c]ngx_http_request_t) callconv(.c) ngx
     const cost = getRequestCost(r, lccf);
 
     if (shouldSkipRateLimit(r, lccf)) {
+        http.recordPolicyOutcome(.ratelimit_skipped);
         setCtx(r, decision_allow, resolved.key, resolved.source, cost);
         return NGX_DECLINED;
     }
@@ -563,9 +564,12 @@ fn ngx_http_ratelimit_access_handler(r: [*c]ngx_http_request_t) callconv(.c) ngx
     const shpool = getRateLimitShpool() orelse return NGX_DECLINED;
     const store = getRateLimitStore() orelse return NGX_DECLINED;
     shm.ngx_shmtx_lock(&shpool.*.mutex);
+    const previous = store.*.capacity_rejected;
     const delay = checkRateLimit(store, id, getCurrentTimeSec(), lccf.*.rate +| lccf.*.burst, cost);
+    const saturated = store.*.capacity_rejected != previous;
     shm.ngx_shmtx_unlock(&shpool.*.mutex);
 
+    http.recordPolicyOutcome(if (delay == 0) .ratelimit_allowed else if (saturated) .ratelimit_capacity else .ratelimit_rejected);
     if (delay == 0) {
         setCtx(r, decision_allow, resolved.key, resolved.source, cost);
         return NGX_DECLINED; // Request allowed
