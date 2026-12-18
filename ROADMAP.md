@@ -205,12 +205,14 @@ A confirmed regression in any module takes precedence over the queue.
 
 ### Priority 2 · Integration and load coverage
 
-5. [ ] **[njs](src/modules/njs-nginx-module/README.md),
+5. [x] **[njs](src/modules/njs-nginx-module/README.md),
    [pgrest](src/modules/pgrest-nginx-module/README.md) and
-   [Redis](src/modules/redis-nginx-module/README.md)**. Recheck sequential
-   queries against the mock and real database with delayed responses, a
-   spilled body and client cancellation. Assert rollback or one commit
-   and one Redis mutation. Keep the [pgrest plan](src/modules/pgrest-nginx-module/ROADMAP.md)
+   [Redis](src/modules/redis-nginx-module/README.md)**. (2026-12-18)
+   `ca1e473` covers slow [mock SQL and Redis](tests/njs/combo-subrequest.test.js)
+   with spilled bodies, one increment per request and cancellation.
+   [Real PostgreSQL](tests/pgrest/pgrest.subrequest.container.test.js) committed each
+   completed write once and rolled back the cancelled transaction.
+   Keep the [pgrest plan](src/modules/pgrest-nginx-module/ROADMAP.md)
    for SQL parity. Defer Redis Cluster until routing and retry semantics
    preserve non-idempotent operations.
 6. [x] **[Consul](src/modules/consul-nginx-module/README.md)**. (2026-12-18)
@@ -219,22 +221,29 @@ A confirmed regression in any module takes precedence over the queue.
    TLS failure, and removal on a valid empty catalog. Keep the [direct client](tests/consul)
    at one read per lookup. Defer TTL caching until callers specify an
    acceptable delay for ACL revocation and KV changes.
-7. [ ] **[nftset](src/modules/nftset-nginx-module/README.md) and
-   [WAF](src/modules/waf-nginx-module/README.md)**. Measure worker latency
-   on Netlink timeouts and high-contention reputation lookups. Test
-   native IPv6 on supported kernels, cache invalidation and conflicting
-   policies at capacity. Preserve explicit fail-open and fail-closed modes.
-8. [ ] **[Worker events](src/modules/worker-events-nginx-module/README.md),
+7. [x] **[nftset](src/modules/nftset-nginx-module/README.md) and
+   [WAF](src/modules/waf-nginx-module/README.md)**. (2026-12-18)
+   `ef04a8a` measures a 12 ms median single-worker wait with a
+   [missing Netlink reply](tests/nftset/deadline.test.js) under both failure
+   policies. [Native Docker coverage](tests/nftset/nftset.container.test.js)
+   passed IPv6 and cache invalidation. The [WAF test](tests/waf/waf.test.js)
+   mixed 576 lookups at 24 concurrency across two replacement workers and
+   256 live bans. Observed p95 was 23 ms on a busy debug host.
+8. [x] **[Worker events](src/modules/worker-events-nginx-module/README.md),
    [cache tags](src/modules/cache-tags-nginx-module/README.md) and
-   [cache purge](src/modules/cache-purge-nginx-module/README.md)**. Mix
-   native publishers, expiry and purge under load through ring wrap and
-   reload. Reconcile published, overwritten and failed events. Preserve
-   exact/prefix semantics and the explicit metadata-only response.
-9. [ ] **[JWT](src/modules/jwt-nginx-module/README.md) and
-   [WeChat Pay](src/modules/wechatpay-nginx-module/README.md)**. Recheck
-   key rollover during requests, algorithm/key mismatch and provider
-   retries under load. Keep token verification, payment replay protection
-   and message-push redelivery contracts distinct.
+   [cache purge](src/modules/cache-purge-nginx-module/README.md)**. (2026-12-18)
+   `ef04a8a` tests [two-worker churn](tests/cache-purge/cache-purge.test.js)
+   across wrap, expiry and reload. 288 purge notifications gave 192 successes
+   and 96 failed publications. With 12 membership updates the ring retained
+   8 of 204 events and overwrote 196. Exact and prefix removals kept
+   `physical_cache_invalidated=false`.
+9. [x] **[JWT](src/modules/jwt-nginx-module/README.md) and
+   [WeChat Pay](src/modules/wechatpay-nginx-module/README.md)**. (2026-12-18)
+   `ef04a8a` covers [pending JWT lookups](tests/jwt/jwt-keyrequest.test.js)
+   during key overlap and withdrawal, including algorithm mismatch.
+   [Payment retries](tests/wechatpay/rollover.test.js) passed once in 24
+   and stayed protected through key rotation. All 24 authenticated
+   [message retries](tests/wechat-notify/notify.test.js) passed as intended.
 
 ### Priority 3 · Opt-in extensions and maintenance
 
