@@ -425,6 +425,9 @@ fn bindDynamicPeerSource(
     const tried_mem = core.castPtr(usize, core.ngx_pcalloc(r.*.pool, tried_words * @sizeOf(usize))) orelse return core.NGX_ERROR;
 
     applyDynamicPeerGraph(ctx, rrp, peers, tried_mem, generation, bcf.peer_source_ctx, @ptrCast(@constCast(vtable.release_generation)));
+    // The configured static group may have a different number of peers.
+    // nginx applies proxy_next_upstream_tries after this init callback.
+    r.*.upstream.*.peer.tries = peers.*.tries;
     transferred = true;
     incrementMetric(.runtime_peer_source_requests_total);
     return core.NGX_OK;
@@ -888,6 +891,32 @@ fn queueIssuedCookie(ctx: *BalancerRequestCtx, cookie: ngx_str_t, rotate: bool) 
 // Per-request: select a peer.
 // On the first call, applies sticky selection or falls back per policy.
 // On retries (sticky_used != 0), delegates directly to the original round-robin picker.
+// Round robin normally ignores module health and drain state. Mask peers
+// on the request's own bitmap so neither the shared graph nor a concurrent
+// request changes. Single-peer nginx groups bypass the tried bitmap.
+fn managedRoundRobin(pc: [*c]ngx_peer_connection_t, ctx: *BalancerRequestCtx, bcf: *BalancerSrvConf) ngx_int_t {
+    const orig_get: *const fn ([*c]ngx_peer_connection_t, ?*anyopaque) callconv(.c) ngx_int_t = @ptrCast(@alignCast(ctx.original_get));
+    if (bcf.peer_source_vtable != null) {
+        const rrp = core.castPtr(ngx_http_upstream_rr_peer_data_t, ctx.original_data) orelse return core.NGX_ERROR;
+        const peers = rrp.*.peers;
+        const source = bcf.peer_source_ctx;
+        var peer = peers.*.peer;
+        var index: usize = 0;
+        var eligible = false;
+        while (peer != null) : (index += 1) {
+            if (ngz_healthcheck_is_peer_eligible(peer.*.name.data, peer.*.name.len) == 0 or peerSourceIsDraining(source, bcf.peer_source_vtable, peer.*.name.data, peer.*.name.len)) {
+                mark_peer_tried(rrp, index);
+            } else eligible = true;
+            peer = peer.*.next;
+        }
+        if (!eligible and peers.*.next == null) {
+            pc.*.name = peers.*.name;
+            return core.NGX_BUSY;
+        }
+    }
+    return orig_get(pc, ctx.original_data);
+}
+
 export fn upstream_balancer_get_peer(
     pc: [*c]ngx_peer_connection_t,
     data: ?*anyopaque,
@@ -906,7 +935,7 @@ export fn upstream_balancer_get_peer(
 
     // Passthrough when sticky mode is off.
     if (bcf.*.sticky_mode == STICKY_OFF) {
-        return orig_get(pc, ctx.original_data);
+        return managedRoundRobin(pc, ctx, bcf);
     }
 
     incrementMetric(if (bcf.*.sticky_mode == STICKY_COOKIE) .sticky_cookie_requests_total else .sticky_header_requests_total);
@@ -928,7 +957,7 @@ export fn upstream_balancer_get_peer(
         }
         incrementMetric(.fallback_next_total);
         ngx.log.ngz_log_error(ngx.log.NGX_LOG_DEBUG, pc.*.log, 0, "upstream_balancer: sticky key absent, fallback next\x00", .{});
-        const rc = orig_get(pc, ctx.original_data);
+        const rc = managedRoundRobin(pc, ctx, bcf);
         if (rc == core.NGX_OK) {
             if (rrp.*.current != null) {
                 if (buildIssuedCookieValue(r, bcf, rrp.*.current)) |cookie| queueIssuedCookie(ctx, cookie, false);
@@ -960,7 +989,7 @@ export fn upstream_balancer_get_peer(
         if (bcf.*.fallback_mode == FALLBACK_OFF) return core.NGX_BUSY;
         peers_unlock(peers);
         peers_locked = false;
-        return orig_get(pc, ctx.original_data);
+        return managedRoundRobin(pc, ctx, bcf);
     }
 
     var direct_target_missed = false;
@@ -979,7 +1008,7 @@ export fn upstream_balancer_get_peer(
         incrementMetric(.fallback_next_total);
         peers_unlock(peers);
         peers_locked = false;
-        const rc = orig_get(pc, ctx.original_data);
+        const rc = managedRoundRobin(pc, ctx, bcf);
         if (rc == core.NGX_OK and direct_target != null) {
             if (rrp.*.current != null) {
                 if (buildIssuedCookieValue(r, bcf, rrp.*.current)) |cookie| queueIssuedCookie(ctx, cookie, true);
@@ -1018,8 +1047,9 @@ export fn upstream_balancer_free_peer(
     const ctx = @as(*BalancerRequestCtx, @ptrCast(@alignCast(data)));
     const orig_free: *const fn ([*c]ngx_peer_connection_t, ?*anyopaque, ngx_uint_t) callconv(.c) void =
         @ptrCast(@alignCast(ctx.original_free));
+    // free_peer ends one attempt. nginx may immediately retry using the
+    // same rrp and tried bitmap. Only pool cleanup ends the generation pin.
     orig_free(pc, ctx.original_data, state);
-    releaseDynamicPeerGraph(ctx);
 }
 
 export fn upstream_balancer_register_peer_source(

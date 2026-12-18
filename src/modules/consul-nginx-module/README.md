@@ -314,3 +314,14 @@ These variables expose per-request Consul state to `nginz-njs` scripted modules 
 ### Engineering Audit Verdict (2026-07-12)
 
 **Verdict: S0/S1 CORE FIXED (2026-07-12).** Request construction uses a checked 16 KiB pool writer with URL encoding and header-injection rejection; `host[:port]` parsing rejects invalid/overflow ports and supports bracketed IPv6. Service/catalog JSON uses a checked, fully escaping 64 KiB pool writer. Response parsing waits for a complete bounded frame, accepts strict Content-Length or chunked framing, incrementally tolerates split reads, and rejects malformed chunks or overflow. Focused coverage includes split chunked JSON and 80 escaped service records beyond the former 8 KiB limit; the 19-case suite is green.
+
+### Membership and read freshness
+
+The membership poller uses separate settings. In a
+`dynamic_upstreams_source consul;` location, use
+`dynamic_upstreams_consul_address 127.0.0.1:8501;`,
+`dynamic_upstreams_consul_tls on;` and
+`dynamic_upstreams_consul_tls_name consul.example.org;`.
+The direct read client continues to query once per lookup. TTL caching
+would delay visibility of KV changes and ACL revocation. The refresh
+interval for upstream membership has no effect on KV reads.

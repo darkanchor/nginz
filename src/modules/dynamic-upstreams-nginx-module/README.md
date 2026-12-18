@@ -69,7 +69,10 @@ This module should **not** own:
 | `dynamic_upstreams_refresh` | `<milliseconds>` | `location` | Configure background reconciliation cadence |
 | `dynamic_upstreams_worker_events_zone` | `<zone>` | `location` | Explicit worker-events zone for native notifications |
 | `dynamic_upstreams_worker_events_channel` | `<channel>` | `location` | Publish snapshot activation notifications to the configured worker-events zone |
-| `dynamic_upstreams_consul_address` | `<ip:port>` | `location` | Consul agent address (IP literal + port, default port 8500) |
+| `dynamic_upstreams_consul_address` | `<ip:port>` | `location` | Consul host and port, default port 8500 |
+| `dynamic_upstreams_consul_tls` | `on/off` | `location` | Enable verified HTTPS, default off |
+| `dynamic_upstreams_consul_tls_name` | `<name>` | `location` | Override the certificate name and SNI |
+| `dynamic_upstreams_consul_trusted_certificate` | `<pem-file>` | `location` | Add a CA bundle to platform roots |
 | `dynamic_upstreams_consul_service` | `<name>` | `location` | Consul service name to query via `/v1/health/service/<name>?passing=true` |
 | `dynamic_upstreams_consul_tag` | `<tag>` | `location` | Optional tag filter applied to the health query |
 | `dynamic_upstreams_consul_token` | `<token>` | `location` | Optional Consul ACL token sent as `X-Consul-Token` |
@@ -266,7 +269,10 @@ http {
             dynamic_upstreams_api;
             dynamic_upstreams_target api_backend;
             dynamic_upstreams_source consul;
-            dynamic_upstreams_consul_address 127.0.0.1:8500;
+            dynamic_upstreams_consul_address 127.0.0.1:8501;
+            dynamic_upstreams_consul_tls on;
+            dynamic_upstreams_consul_tls_name consul.example.org;
+            # dynamic_upstreams_consul_trusted_certificate /etc/nginx/consul-ca.pem;
             dynamic_upstreams_consul_service api-backend;
             dynamic_upstreams_consul_tag primary;
             dynamic_upstreams_consul_dc dc-west;
@@ -405,11 +411,22 @@ Fixed: request-path snapshot pinning no longer acquires the slab mutex. A short 
 
 ### 3. Consul refresh transport
 
-Worker 0 owns one event-driven HTTP refresh per entry. A timer tick during
-a refresh skips that entry. The [Consul tests](../../../tests/dynamic-upstreams/dynamic-upstreams.test.js)
-cover timer liveness, timeout, malformed replies, unchanged membership
-and a valid empty result. This adapter requires IP literals and does
-not inherit `consul_tls` from the separate read client.
+Worker 0 polls Consul asynchronously with a one-second network deadline.
+A shared lease prevents overlapping polls across reload. The adapter defaults
+to HTTP and has its own TLS settings. It accepts a host and port, using the
+nginx resolver for DNS. Failed TLS, timeout, broken framing and malformed
+catalogs retain the last good membership. A valid `[]` publishes zero peers.
+
+Managed requests keep a generation pinned through retries and release it
+at request cleanup, including client disconnects. Round robin also honors
+drain and probe eligibility. Undrain leaves health and slow start in force.
+A concurrent replacement can make a membership PATCH stale. On HTTP 409,
+read the current set and recompute the change.
+
+GET reports `active_pins` excluding that GET, `retired_pins`,
+`retired_generations`, `refresh_owner` (the active Consul poll's worker PID
+or zero), and `last_activation_lock_ns`. The timing covers the last changed
+snapshot under the slab lock. It excludes validation and waiting for the lock.
 
 ## Next-Term Roadmap
 
@@ -485,7 +502,7 @@ Remove `shpool->mutex` from `du_get_active_peers()` while preserving safe snapsh
 - `du_get_active_peers` is now lockless: atomic load of `store.active` (`.acquire`) → speculative refcount increment → re-load to verify still active → return on match; release and retry (up to 4 attempts) on mismatch. No slab mutex held on the request hot path.
 - `store.active` writes use `@atomicStore` with `.release` (still under slab mutex in the writer), pairing correctly with `.acquire` loads in the reader.
 - `du_release_generation` delegates the final free to `reap_draining` (which runs under slab mutex) rather than freeing inline. This makes `reap_draining` the single owner of the free path, preventing a concurrent lockless reader from racing with a free.
-- **Known residual risk**: between the atomic pointer load and the refcount increment, a concurrent PUT + full drain + reaper cycle on another worker could free the snapshot. The race window is 1–2 CPU instructions (~1 ns); the reaper cycle requires TCP I/O + mutex acquisition (~µs minimum). No epoch-based reclamation is implemented; a future phase may add it if empirical data shows this matters.
+- The reaper checks the acquisition guard before reading the pin count.
 - All 38 existing integration tests pass with the new implementation.
 
 **Phase 5 implementation summary (2026-05-09)**
@@ -529,4 +546,8 @@ Add operator-visible incremental control without abandoning the immutable whole-
 
 ### Engineering Audit Verdict (2026-07-12)
 
-**Verdict: S0 CONCURRENT LIFETIME FIXED; STRESS PROOF OPEN.** Drain validation now pins the active snapshot for the complete traversal and releases it through the existing refcount protocol. All drain-table readers take the slab mutex used by drain/undrain mutation, eliminating races with whole-entry swaps. Paired balancer request cleanup prevents abandoned generation pins. The focused 58-case suite is green on isolated rerun (one preceding run had a non-reproduced validation-request reset); sustained PUT/PATCH/drain/traffic, reload, client-abort, and slab-pressure stress remains the acceptance proof.
+`tests/dynamic-upstreams/lifetime.test.js` mixes replacement, drain, retries,
+disconnects and graceful reload across two workers. It samples activation
+lock time at two and 256 peers. The slab allocation strategy remains unchanged.
+`tests/dynamic-upstreams/consul-tls.test.js` covers the shared poll lease,
+private trust, malformed replies, TLS failures and empty membership.

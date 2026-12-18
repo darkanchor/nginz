@@ -485,4 +485,12 @@ Reduce avoidable sticky remapping when `dynamic-upstreams` starts applying parti
 
 ### Engineering Audit Verdict (2026-07-12)
 
-**Verdict: S0 GENERATION LIFETIME FIXED; STRESS PROOF OPEN.** Every request now registers an idempotent pool-cleanup backstop before binding a dynamic generation, while the normal `free_peer` path retains eager release. Initialization failures after `get_active_peers` release the pin before returning. Unit coverage proves cleanup double-invocation releases exactly once, and the focused 29-case balancer suite remains green. No-peer/client-abort/reload/slab-pressure stress coverage is still required before declaring the combined dynamic peer subsystem fully proven.
+For a managed group, place `dynamic_upstreams_managed;` in the upstream
+alongside `upstream_balancer_sticky_cookie route;`. The initial selection
+checks drain, health and slow start even when the cookie is missing.
+Retries stay on the original generation. Each attempt releases its
+connection accounting, and request cleanup releases the generation even
+when the client disconnects. Check `retired_pins` in the management API
+after draining long requests.
+
+`tests/dynamic-upstreams/lifetime.test.js` exercises the retry and disconnect paths through replacement and graceful reload.

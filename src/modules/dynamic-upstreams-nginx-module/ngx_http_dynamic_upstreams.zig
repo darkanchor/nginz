@@ -74,43 +74,12 @@ const DU_ERROR_REFRESH_NOT_CONFIGURED: u32 = 4004;
 const DU_ERROR_ALL_PEERS_UNHEALTHY: u32 = 5031;
 const MAX_REFRESH_ENTRIES: usize = 32;
 
-// ── C socket API for async consul polling ────────────────────────────────────
-
-const AF_INET: c_int = 2;
-const SOCK_STREAM: c_int = 1;
-const IPPROTO_TCP: c_int = 6;
-const SOL_SOCKET: c_int = 1;
-const SO_ERROR: c_int = 4;
-const F_GETFL: c_int = 3;
-const F_SETFL: c_int = 4;
-const O_NONBLOCK: c_int = 0o4000;
-const MSG_NOSIGNAL: c_int = 0x4000;
+const fetch = http.fetch;
+extern var ngx_exiting: ngx_uint_t;
+extern var ngx_pid: c_int;
+extern var ngx_current_msec: ngx_msec_t;
 const CONSUL_RECV_BUF_SIZE: usize = 256 * 1024;
 const CONSUL_TIMEOUT_MS: ngx_msec_t = 1000;
-const EINTR: c_int = 4;
-const EAGAIN: c_int = 11;
-const EWOULDBLOCK: c_int = 11;
-const EINPROGRESS: c_int = 115;
-
-const sockaddr_in = extern struct {
-    sin_family: u16,
-    sin_port: u16,
-    sin_addr: u32,
-    sin_zero: [8]u8,
-};
-
-extern fn socket(domain: c_int, typ: c_int, protocol: c_int) c_int;
-extern fn connect(sockfd: c_int, addr: ?*const anyopaque, addrlen: c_uint) c_int;
-extern fn send(sockfd: c_int, buf: [*c]const u8, len: usize, flags: c_int) isize;
-extern fn recv(sockfd: c_int, buf: [*c]u8, len: usize, flags: c_int) isize;
-extern fn close(fd: c_int) c_int;
-extern fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
-extern fn getsockopt(sockfd: c_int, level: c_int, optname: c_int, optval: ?*anyopaque, optlen: [*c]c_uint) c_int;
-extern fn htons(hostshort: u16) u16;
-extern fn inet_pton(af: c_int, src: [*c]const u8, dst: ?*anyopaque) c_int;
-extern fn __errno_location() [*c]c_int;
-extern fn ngx_close_connection(c: [*c]core.ngx_connection_t) void;
-
 // ── Per-location config ─────────────────────────────────────────────────────
 
 const dynamic_upstreams_loc_conf = extern struct {
@@ -132,6 +101,11 @@ const dynamic_upstreams_loc_conf = extern struct {
     consul_tag: ngx_str_t,
     consul_token: ngx_str_t,
     consul_dc: ngx_str_t,
+    consul_tls: ngx_flag_t,
+    consul_tls_name: ngx_str_t,
+    consul_trusted_certificate: ngx_str_t,
+    ssl: [*c]ngx.ssl.ngx_ssl_t,
+    dns: [*c]core.ngx_resolver_t,
 };
 
 const RefreshEntry = struct {
@@ -141,23 +115,12 @@ const RefreshEntry = struct {
     ctx: ?*ConsulRefreshCtx,
 };
 
-const ConsulRefreshState = enum {
-    connecting,
-    writing,
-    reading,
-};
-
 const ConsulRefreshCtx = struct {
     entry: *RefreshEntry,
     lccf: [*c]dynamic_upstreams_loc_conf,
     ducf: [*c]DynamicUpstreamsSrvConf,
     pool: [*c]core.ngx_pool_t,
-    connection: [*c]core.ngx_connection_t,
-    request: ngx_str_t,
-    response_buf: [*c]u8,
-    response_len: usize,
-    send_pos: usize,
-    state: ConsulRefreshState,
+    client: ?*fetch.Client = null,
 };
 
 const JournalEntry = struct {
@@ -195,6 +158,9 @@ const UpstreamStore = extern struct {
     active: ?*anyopaque, // *Snapshot, swapped atomically under shmtx
     draining_head: ?*anyopaque, // *Snapshot linked list of draining snapshots
     pin_readers: c_ulong,
+    last_activation_lock_ns: u64,
+    refresh_owner: c_int,
+    refresh_until: ngx_msec_t,
     last_error_code: u32,
     last_error_at_msec: i64,
     last_success_at_msec: i64,
@@ -278,20 +244,18 @@ fn dupSlabStrPtr(shpool: [*c]core.ngx_slab_pool_t, src_data: [*c]u8, src_len: us
     return dst;
 }
 
+fn monotonicNs() u64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
 fn currentTimeMsec() i64 {
     const tp = core.ngx_timeofday();
     if (tp) |t| {
         return @as(i64, @intCast(t.*.sec)) * 1000 + @as(i64, @intCast(t.*.msec));
     }
     return 0;
-}
-
-fn errno_value() c_int {
-    return __errno_location().*;
-}
-
-fn is_retryable_socket_errno(err: c_int) bool {
-    return err == EAGAIN or err == EWOULDBLOCK or err == EINTR;
 }
 
 fn is_json_content_type(r: [*c]ngx_http_request_t) bool {
@@ -600,6 +564,7 @@ fn create_loc_conf(cf: [*c]ngx_conf_t) callconv(.c) ?*anyopaque {
     lccf.*.consul_tag = ngx_null_str;
     lccf.*.consul_token = ngx_null_str;
     lccf.*.consul_dc = ngx_null_str;
+    lccf.*.consul_tls = conf.NGX_CONF_UNSET;
     return lccf;
 }
 
@@ -624,6 +589,9 @@ fn merge_loc_conf(cf: [*c]ngx_conf_t, parent: ?*anyopaque, child: ?*anyopaque) c
     if (c.*.consul_service.len == 0) c.*.consul_service = prev.*.consul_service;
     if (c.*.consul_tag.len == 0) c.*.consul_tag = prev.*.consul_tag;
     if (c.*.consul_token.len == 0) c.*.consul_token = prev.*.consul_token;
+    if (c.*.consul_tls == conf.NGX_CONF_UNSET) c.*.consul_tls = if (prev.*.consul_tls == conf.NGX_CONF_UNSET) 0 else prev.*.consul_tls;
+    if (c.*.consul_tls_name.len == 0) c.*.consul_tls_name = prev.*.consul_tls_name;
+    if (c.*.consul_trusted_certificate.len == 0) c.*.consul_trusted_certificate = prev.*.consul_trusted_certificate;
     if (c.*.consul_dc.len == 0) c.*.consul_dc = prev.*.consul_dc;
 
     if (c.*.api_enabled != 0 and c.*.target_uscf == core.nullptr(ngx_http_upstream_srv_conf_t)) {
@@ -645,6 +613,18 @@ fn merge_loc_conf(cf: [*c]ngx_conf_t, parent: ?*anyopaque, child: ?*anyopaque) c
                 return @constCast("dynamic_upstreams_refresh requires dynamic_upstreams_source_file");
             }
         } else {
+            if (c.*.consul_tls == 1) {
+                c.*.ssl = core.ngz_pcalloc(ngx.ssl.ngx_ssl_t, cf.*.pool) orelse return conf.NGX_CONF_ERROR;
+                if (!ngx.ssl.configure_verified_client(cf, c.*.ssl)) return conf.NGX_CONF_ERROR;
+                if (c.*.consul_trusted_certificate.len > 0 and !ngx.ssl.add_trusted_certificate(cf, c.*.ssl, &c.*.consul_trusted_certificate)) return conf.NGX_CONF_ERROR;
+            } else if (c.*.consul_tls_name.len != 0 or c.*.consul_trusted_certificate.len != 0) {
+                return @constCast("Consul trust and name require dynamic_upstreams_consul_tls on");
+            }
+            const clcf = core.castPtr(http.ngx_http_core_loc_conf_t, conf.ngx_http_conf_get_module_loc_conf(cf, &ngx_http_core_module)) orelse return conf.NGX_CONF_ERROR;
+            c.*.dns = fetch.resolver(cf, clcf.*.resolver);
+            for ([_]ngx_str_t{ c.*.consul_host, c.*.consul_tls_name, c.*.consul_token, c.*.consul_service, c.*.consul_dc, c.*.consul_tag }) |arg| {
+                if (arg.len > 0 and std.mem.indexOfAny(u8, arg.data[0..arg.len], "\r\n\x00") != null) return @constCast("invalid Consul request field");
+            }
             if (c.*.consul_host.len == 0 or c.*.consul_host.data == null) {
                 return @constCast("dynamic_upstreams_consul_address is required for consul source");
             }
@@ -997,6 +977,7 @@ fn set_dynamic_upstreams_consul_address(
                     return @constCast("dynamic_upstreams_consul_address: invalid port");
                 };
             }
+            if (host_len == 0 or port == 0 or port > 65535) return @constCast("invalid Consul address");
             const data = core.castPtr(u8, core.ngx_pnalloc(cf.*.pool, host_len + 1)) orelse
                 return conf.NGX_CONF_ERROR;
             @memcpy(core.slicify(u8, data, host_len), slice[0..host_len]);
@@ -1029,7 +1010,7 @@ const JsonBuilder = struct {
     }
 
     fn appendFmt(self: *JsonBuilder, comptime fmt: []const u8, args: anytype) void {
-        var tmp: [128]u8 = undefined;
+        var tmp: [256]u8 = undefined;
         const s = std.fmt.bufPrint(&tmp, fmt, args) catch return;
         self.append(s);
     }
@@ -1056,6 +1037,17 @@ fn handle_get(r: [*c]ngx_http_request_t) ngx_int_t {
 
     // Pin the active snapshot (increment refcount while holding lock) so it
     // cannot be freed by a concurrent PUT + du_release_generation on another worker.
+    var active_pins: usize = 0;
+    var retired_pins: usize = 0;
+    var retired_generations: usize = 0;
+    var lock_ns: u64 = 0;
+    var refresh_owner: c_int = 0;
+    var last_error_code: u32 = 0;
+    var last_error_at_msec: i64 = 0;
+    var last_success_at_msec: i64 = 0;
+    var restored_from_journal: u8 = 0;
+    var restore_error_code: u32 = 0;
+    var drain_count: u32 = 0;
     var pinned_generation: u64 = 0;
     var pinned_ducf: ?[*c]DynamicUpstreamsSrvConf = null;
     var active_snapshot: ?[*c]Snapshot = null;
@@ -1063,9 +1055,24 @@ fn handle_get(r: [*c]ngx_http_request_t) ngx_int_t {
         if (get_shpool(ducf.?.*.zone)) |shpool| {
             shm.ngx_shmtx_lock(&shpool.*.mutex);
             if (core.castPtr(UpstreamStore, ducf.?.*.store)) |s| {
+                last_error_code = s.*.last_error_code;
+                last_error_at_msec = s.*.last_error_at_msec;
+                last_success_at_msec = s.*.last_success_at_msec;
+                restored_from_journal = s.*.restored_from_journal;
+                restore_error_code = s.*.restore_error_code;
+                drain_count = s.*.drain_count;
+                lock_ns = s.*.last_activation_lock_ns;
+                refresh_owner = s.*.refresh_owner;
+                var old = s.*.draining_head;
+                while (old) |raw| {
+                    const snap: *Snapshot = @ptrCast(@alignCast(raw));
+                    retired_generations += 1;
+                    retired_pins += @atomicLoad(c_ulong, &snap.refcount, .acquire);
+                    old = snap.next_draining;
+                }
                 if (s.*.active) |ap| {
                     if (core.castPtr(Snapshot, ap)) |sn| {
-                        _ = @atomicRmw(c_ulong, &sn.*.refcount, .Add, 1, .monotonic);
+                        active_pins = @atomicRmw(c_ulong, &sn.*.refcount, .Add, 1, .monotonic);
                         pinned_generation = @intFromPtr(sn);
                         pinned_ducf = ducf.?;
                         active_snapshot = sn;
@@ -1082,31 +1089,6 @@ fn handle_get(r: [*c]ngx_http_request_t) ngx_int_t {
     else
         core.slicify(u8, lccf.*.source.data, lccf.*.source.len);
     const generation: u64 = if (active_snapshot) |sn| sn.*.generation else 0;
-    const last_error_code: u32 = if (managed and ducf != null and ducf.?.*.store != core.nullptr(UpstreamStore))
-        ducf.?.*.store.*.last_error_code
-    else
-        0;
-    const last_error_at_msec: i64 = if (managed and ducf != null and ducf.?.*.store != core.nullptr(UpstreamStore))
-        ducf.?.*.store.*.last_error_at_msec
-    else
-        0;
-    const last_success_at_msec: i64 = if (managed and ducf != null and ducf.?.*.store != core.nullptr(UpstreamStore))
-        ducf.?.*.store.*.last_success_at_msec
-    else
-        0;
-    const restored_from_journal: u8 = if (managed and ducf != null and ducf.?.*.store != core.nullptr(UpstreamStore))
-        ducf.?.*.store.*.restored_from_journal
-    else
-        0;
-    const restore_error_code: u32 = if (managed and ducf != null and ducf.?.*.store != core.nullptr(UpstreamStore))
-        ducf.?.*.store.*.restore_error_code
-    else
-        0;
-    const drain_count: u32 = if (managed and ducf != null and ducf.?.*.store != core.nullptr(UpstreamStore)) blk: {
-        const s: *UpstreamStore = @ptrCast(@alignCast(ducf.?.*.store));
-        break :blk @atomicLoad(u32, &s.drain_count, .acquire);
-    } else 0;
-
     // Count peers (from snapshot or static fallback)
     var peer_count: usize = 0;
     if (active_snapshot) |sn| {
@@ -1120,8 +1102,11 @@ fn handle_get(r: [*c]ngx_http_request_t) ngx_int_t {
     }
 
     // Estimate JSON size
-    const est: usize = 320 + target_name.len + source_name.len + peer_count * 80;
-    var jb = JsonBuilder.init(r.*.pool, est) orelse return core.NGX_ERROR;
+    const est: usize = 640 + target_name.len + source_name.len + peer_count * 128;
+    var jb = JsonBuilder.init(r.*.pool, est) orelse {
+        if (pinned_generation != 0) du_release_generation(@ptrCast(pinned_ducf.?), null, pinned_generation);
+        return core.NGX_ERROR;
+    };
     const start = jb.w;
 
     jb.append("{\"module\":\"dynamic_upstreams\",\"target\":\"");
@@ -1146,6 +1131,7 @@ fn handle_get(r: [*c]ngx_http_request_t) ngx_int_t {
     jb.appendFmt("{d}", .{restore_error_code});
     jb.append(",\"drain_count\":");
     jb.appendFmt("{d}", .{drain_count});
+    jb.appendFmt(",\"active_pins\":{d},\"retired_pins\":{d},\"retired_generations\":{d},\"last_activation_lock_ns\":{d},\"refresh_owner\":{d}", .{ active_pins, retired_pins, retired_generations, lock_ns, refresh_owner });
     jb.append(",\"peers\":[");
 
     var first = true;
@@ -1308,10 +1294,10 @@ fn parse_peer_spec_value(ducf: [*c]DynamicUpstreamsSrvConf, item: [*c]cjson.cJSO
 }
 
 fn pin_active_snapshot_for_store(store: *UpstreamStore) ?u64 {
-    _ = @atomicRmw(c_ulong, &store.pin_readers, .Add, 1, .acq_rel);
-    defer _ = @atomicRmw(c_ulong, &store.pin_readers, .Sub, 1, .acq_rel);
+    _ = @atomicRmw(c_ulong, &store.pin_readers, .Add, 1, .seq_cst);
+    defer _ = @atomicRmw(c_ulong, &store.pin_readers, .Sub, 1, .seq_cst);
 
-    const active_int = @atomicLoad(usize, @as(*const usize, @ptrCast(&store.active)), .acquire);
+    const active_int = @atomicLoad(usize, @as(*const usize, @ptrCast(&store.active)), .seq_cst);
     if (active_int == 0) return null;
     const snap: *Snapshot = @ptrFromInt(active_int);
     _ = @atomicRmw(c_ulong, &snap.refcount, .Add, 1, .acq_rel);
@@ -1645,6 +1631,7 @@ fn activate_snapshot_from_specs(
     allow_empty_peers: bool,
     skip_health_filter: bool,
     publish_restored_event: bool,
+    expected_generation: ?u64,
 ) ActivationResult {
     if (addr_count == 0 and !allow_empty_peers) {
         record_store_error(ducf, DU_ERROR_INVALID_PAYLOAD);
@@ -1706,6 +1693,15 @@ fn activate_snapshot_from_specs(
     }
 
     shm.ngx_shmtx_lock(&shpool.*.mutex);
+
+    const locked_at = monotonicNs();
+    if (expected_generation) |expected| {
+        const active = if (store.*.active) |ptr| @as(*Snapshot, @ptrCast(@alignCast(ptr))).generation else 0;
+        if (active != expected) {
+            shm.ngx_shmtx_unlock(&shpool.*.mutex);
+            return .{ .err = .{ .status = 409, .body = ngx_string("{\"module\":\"dynamic_upstreams\",\"error\":\"generation changed during PATCH\"}") } };
+        }
+    }
 
     if (allow_noop_if_same and store.*.active != null and active_snapshot_matches_specs(store, eligible_specs, eligible_count)) {
         const current_generation = (core.castPtr(Snapshot, store.*.active.?)).?.*.generation;
@@ -1855,7 +1851,7 @@ fn activate_snapshot_from_specs(
 
     const old_active = store.*.active;
     const store_typed: *UpstreamStore = @ptrCast(@alignCast(store));
-    @atomicStore(usize, @as(*usize, @ptrCast(&store_typed.active)), @intFromPtr(new_snapshot), .release);
+    @atomicStore(usize, @as(*usize, @ptrCast(&store_typed.active)), @intFromPtr(new_snapshot), .seq_cst);
     store.*.next_generation = gen + 1;
     if (old_active) |old_ptr| {
         if (core.castPtr(Snapshot, old_ptr)) |old_snap| {
@@ -1865,6 +1861,7 @@ fn activate_snapshot_from_specs(
         }
     }
 
+    store.*.last_activation_lock_ns = monotonicNs() -| locked_at;
     shm.ngx_shmtx_unlock(&shpool.*.mutex);
     reap_draining(store, shpool);
 
@@ -1929,7 +1926,7 @@ fn build_and_activate_snapshot(
 
         addr_count += 1;
     }
-    return activate_snapshot_from_specs(pool, ducf, uscf, lccf, specs, addr_count, allow_noop_if_same, allow_empty_peers, skip_health_filter, publish_restored_event);
+    return activate_snapshot_from_specs(pool, ducf, uscf, lccf, specs, addr_count, allow_noop_if_same, allow_empty_peers, skip_health_filter, publish_restored_event, null);
 }
 
 fn handle_put(r: [*c]ngx_http_request_t) ngx_int_t {
@@ -2179,7 +2176,7 @@ export fn du_patch_body_handler(r: [*c]ngx_http_request_t) callconv(.c) void {
         var generation = current.generation;
         var peer_count = current.count;
         if (plan.changed) {
-            const result = activate_snapshot_from_specs(r.*.pool, ducf, uscf, lccf, plan.specs, plan.count, false, false, false, false);
+            const result = activate_snapshot_from_specs(r.*.pool, ducf, uscf, lccf, plan.specs, plan.count, false, false, false, false, current.generation);
             switch (result) {
                 .err => |e| {
                     _ = send_json_response(r, e.status, e.body);
@@ -2237,14 +2234,15 @@ export fn du_patch_body_handler(r: [*c]ngx_http_request_t) callconv(.c) void {
     }
     const store: *UpstreamStore = @ptrCast(@alignCast(store_cptr));
 
-    if (is_drain and !peer_exists_in_current_generation_or_static(ducf, uscf, store, addr)) {
-        record_store_error(ducf, DU_ERROR_INVALID_PEER);
+    // Check the same generation that will receive this drain.
+    shm.ngx_shmtx_lock(&shpool.*.mutex);
+    if (is_drain and !peer_exists_locked(uscf, store, addr)) {
+        record_store_error_locked(store, DU_ERROR_INVALID_PEER);
+        shm.ngx_shmtx_unlock(&shpool.*.mutex);
         _ = send_json_response(r, http.NGX_HTTP_NOT_FOUND, ngx_string("{\"module\":\"dynamic_upstreams\",\"error\":\"peer address not present in current upstream\"}"));
         http.ngx_http_finalize_request(r, http.NGX_HTTP_NOT_FOUND);
         return;
     }
-
-    shm.ngx_shmtx_lock(&shpool.*.mutex);
 
     const new_count: u32 = blk: {
         if (is_drain) {
@@ -2291,7 +2289,7 @@ export fn du_patch_body_handler(r: [*c]ngx_http_request_t) callconv(.c) void {
     // Write drain_count with release semantics so readers see updated table entries first.
     @atomicStore(u32, &store.drain_count, new_count, .release);
     const active_generation: u64 = blk: {
-        const active_int = @atomicLoad(usize, @as(*const usize, @ptrCast(&store.active)), .acquire);
+        const active_int = @atomicLoad(usize, @as(*const usize, @ptrCast(&store.active)), .seq_cst);
         if (active_int == 0) break :blk 0;
         const snap: *Snapshot = @ptrFromInt(active_int);
         break :blk snap.generation;
@@ -2327,21 +2325,9 @@ export fn du_patch_body_handler(r: [*c]ngx_http_request_t) callconv(.c) void {
     http.ngx_http_finalize_request(r, core.NGX_OK);
 }
 
-fn peer_exists_in_current_generation_or_static(
-    ducf: [*c]DynamicUpstreamsSrvConf,
-    uscf: [*c]ngx_http_upstream_srv_conf_t,
-    store: *UpstreamStore,
-    addr: []const u8,
-) bool {
-    // Every active-snapshot traversal participates in the same pin/refcount
-    // protocol as balancer requests, so concurrent activation cannot retire
-    // and free the graph while the drain handler walks it.
-    if (pin_active_snapshot_for_store(store)) |active_int| {
-        defer {
-            const ctx: ?*anyopaque = @ptrCast(@alignCast(ducf));
-            du_release_generation(ctx, core.nullptr(ngx_http_upstream_rr_peers_t), active_int);
-        }
-        const snap: *Snapshot = @ptrFromInt(active_int);
+fn peer_exists_locked(uscf: [*c]ngx_http_upstream_srv_conf_t, store: *UpstreamStore, addr: []const u8) bool {
+    if (store.active) |ptr| {
+        const snap: *Snapshot = @ptrCast(@alignCast(ptr));
         var p = snap.peers.*.peer;
         while (p != core.nullptr(ngx_http_upstream_rr_peer_t)) : (p = p.*.next) {
             const name = core.slicify(u8, p.*.name.data, p.*.name.len);
@@ -2385,9 +2371,9 @@ fn reap_draining(store: [*c]UpstreamStore, shpool: [*c]core.ngx_slab_pool_t) voi
     var p = &store.*.draining_head;
     while (p.*) |raw| {
         const sn = core.castPtr(Snapshot, raw) orelse break;
-        const rc = @atomicLoad(c_ulong, &sn.*.refcount, .seq_cst);
-        const pin_readers = @atomicLoad(c_ulong, &store.*.pin_readers, .seq_cst);
-        if (rc == 0 and pin_readers == 0) {
+        // Read the acquisition guard before the pin count. A reader that
+        // just left the guard may now hold the only pin on this snapshot.
+        if (@atomicLoad(c_ulong, &store.*.pin_readers, .seq_cst) == 0 and @atomicLoad(c_ulong, &sn.*.refcount, .seq_cst) == 0) {
             p.* = sn.*.next_draining;
             free_snapshot_locked(shpool, sn);
         } else {
@@ -2461,6 +2447,7 @@ fn consul_build_request(
         req_len += tok_line.len;
     }
 
+    if (req_len + 2 > req_buf.len) return null;
     req_buf[req_len] = '\r';
     req_len += 1;
     req_buf[req_len] = '\n';
@@ -2471,195 +2458,64 @@ fn consul_build_request(
     return ngx_str_t{ .data = mem, .len = req_len };
 }
 
-fn consul_refresh_close_connection(ctx: *ConsulRefreshCtx) void {
-    if (ctx.connection == core.nullptr(core.ngx_connection_t)) return;
-    if (ctx.connection.*.read != core.nullptr(core.ngx_event_t) and ctx.connection.*.read.*.flags.timer_set) {
-        event.ngx_event_del_timer(ctx.connection.*.read);
-    }
-    if (ctx.connection.*.write != core.nullptr(core.ngx_event_t) and ctx.connection.*.write.*.flags.timer_set) {
-        event.ngx_event_del_timer(ctx.connection.*.write);
-    }
-    ngx_close_connection(ctx.connection);
-    ctx.connection = core.nullptr(core.ngx_connection_t);
+// The shared lease also covers the overlap between old and new worker 0
+// during reload. A crashed worker cannot strand the lease indefinitely.
+fn claimRefresh(ctx: *ConsulRefreshCtx) bool {
+    const shpool = get_shpool(ctx.ducf.*.zone) orelse return false;
+    const store = ctx.ducf.*.store;
+    if (store == null) return false;
+    shm.ngx_shmtx_lock(&shpool.*.mutex);
+    defer shm.ngx_shmtx_unlock(&shpool.*.mutex);
+    if (store.*.refresh_owner != 0 and store.*.refresh_until > ngx_current_msec) return false;
+    store.*.refresh_owner = ngx_pid;
+    store.*.refresh_until = ngx_current_msec + CONSUL_TIMEOUT_MS + 250;
+    return true;
+}
+
+fn releaseRefresh(ctx: *ConsulRefreshCtx) bool {
+    const shpool = get_shpool(ctx.ducf.*.zone) orelse return false;
+    const store = ctx.ducf.*.store;
+    shm.ngx_shmtx_lock(&shpool.*.mutex);
+    defer shm.ngx_shmtx_unlock(&shpool.*.mutex);
+    if (store.*.refresh_owner != ngx_pid) return false;
+    store.*.refresh_owner = 0;
+    return true;
 }
 
 fn consul_refresh_finalize(ctx: *ConsulRefreshCtx) void {
-    const pool = ctx.pool;
-    consul_refresh_close_connection(ctx);
+    if (ctx.client) |client| client.cancel();
+    _ = releaseRefresh(ctx);
     ctx.entry.ctx = null;
     ctx.entry.in_flight = false;
-    if (pool != core.nullptr(core.ngx_pool_t)) {
-        core.ngx_destroy_pool(pool);
-    }
+    core.ngx_destroy_pool(ctx.pool);
 }
 
-fn consul_refresh_fail(ctx: *ConsulRefreshCtx, code: u32) void {
-    record_refresh_failure(ctx.ducf, ctx.lccf, code);
-    consul_refresh_finalize(ctx);
+fn consulDone(data: *anyopaque, result: fetch.Failure!fetch.Response) void {
+    const ctx: *ConsulRefreshCtx = @ptrCast(@alignCast(data));
+    ctx.client = null;
+    defer consul_refresh_finalize(ctx);
+    if (ngx_exiting != 0 or @atomicLoad(c_int, &ctx.ducf.*.store.*.refresh_owner, .acquire) != ngx_pid) return;
+    const res = result catch return record_refresh_failure(ctx.ducf, ctx.lccf, DU_ERROR_SOURCE_READ_FAILED);
+    if (res.status != 200) return record_refresh_failure(ctx.ducf, ctx.lccf, DU_ERROR_SOURCE_READ_FAILED);
+    const peers = consul_peers_json(ctx.pool, ngx_string(res.body), ctx.pool.*.log) orelse return record_refresh_failure(ctx.ducf, ctx.lccf, DU_ERROR_INVALID_JSON);
+    activate_refresh_snapshot_json(ctx.pool, ctx.ducf, ctx.lccf, peers, true);
 }
 
-fn consul_refresh_arm(ctx: *ConsulRefreshCtx, want_read: bool, want_write: bool) bool {
-    const c = ctx.connection;
-    if (c == core.nullptr(core.ngx_connection_t)) return false;
-
-    if (c.*.read != core.nullptr(core.ngx_event_t) and c.*.read.*.flags.timer_set) {
-        event.ngx_event_del_timer(c.*.read);
-    }
-    if (c.*.write != core.nullptr(core.ngx_event_t) and c.*.write.*.flags.timer_set) {
-        event.ngx_event_del_timer(c.*.write);
-    }
-
-    if (want_read and http.ngx_handle_read_event(c.*.read, 0) != core.NGX_OK) return false;
-    if (want_write and http.ngx_handle_write_event(c.*.write, 0) != core.NGX_OK) return false;
-
-    if (want_read) event.ngx_event_add_timer(c.*.read, CONSUL_TIMEOUT_MS);
-    if (want_write) event.ngx_event_add_timer(c.*.write, CONSUL_TIMEOUT_MS);
-    return true;
-}
-
-fn consul_refresh_check_connect(ctx: *ConsulRefreshCtx) bool {
-    var so_error: c_int = 0;
-    var so_len: c_uint = @sizeOf(c_int);
-    if (getsockopt(ctx.connection.*.fd, SOL_SOCKET, SO_ERROR, &so_error, &so_len) != 0 or so_error != 0) {
-        consul_refresh_fail(ctx, DU_ERROR_SOURCE_READ_FAILED);
-        return false;
-    }
-    ctx.state = .writing;
-    return true;
-}
-
-const ConsulResponseBodyResult = union(enum) {
-    ok: ngx_str_t,
-    bad_status,
-    invalid_response,
-};
-
-fn consul_refresh_extract_body(ctx: *ConsulRefreshCtx) ConsulResponseBodyResult {
-    const response = core.slicify(u8, ctx.response_buf, ctx.response_len);
-    const sep = "\r\n\r\n";
-    const hdr_end = std.mem.indexOf(u8, response, sep) orelse return .invalid_response;
-
-    const sp1 = std.mem.indexOfScalar(u8, response[0..@min(20, response.len)], ' ') orelse return .invalid_response;
-    if (sp1 + 4 > response.len) return .invalid_response;
-    const status = std.fmt.parseInt(u16, response[sp1 + 1 .. sp1 + 4], 10) catch return .invalid_response;
-    if (status != 200) return .bad_status;
-
-    const body_off = hdr_end + sep.len;
-    return .{ .ok = ngx_str_t{ .data = ctx.response_buf + body_off, .len = ctx.response_len - body_off } };
-}
-
-fn consul_refresh_complete(ctx: *ConsulRefreshCtx) void {
-    const consul_body = switch (consul_refresh_extract_body(ctx)) {
-        .ok => |body| body,
-        .bad_status => {
-            consul_refresh_fail(ctx, DU_ERROR_SOURCE_READ_FAILED);
-            return;
-        },
-        .invalid_response => {
-            consul_refresh_fail(ctx, DU_ERROR_SOURCE_READ_FAILED);
-            return;
-        },
-    };
-
-    const peers_str = consul_peers_json(ctx.pool, consul_body, ctx.connection.*.log) orelse {
-        consul_refresh_fail(ctx, DU_ERROR_INVALID_JSON);
-        return;
-    };
-
-    activate_refresh_snapshot_json(ctx.pool, ctx.ducf, ctx.lccf, peers_str, true);
-    consul_refresh_finalize(ctx);
-}
-
-fn consul_refresh_drive_write(ctx: *ConsulRefreshCtx) void {
-    while (ctx.send_pos < ctx.request.len) {
-        const chunk_ptr = ctx.request.data + ctx.send_pos;
-        const chunk_len = ctx.request.len - ctx.send_pos;
-        const n = send(ctx.connection.*.fd, chunk_ptr, chunk_len, MSG_NOSIGNAL);
-        if (n > 0) {
-            ctx.send_pos += @intCast(n);
-            continue;
-        }
-        if (n < 0 and is_retryable_socket_errno(errno_value())) {
-            if (!consul_refresh_arm(ctx, false, true)) consul_refresh_fail(ctx, DU_ERROR_SOURCE_READ_FAILED);
-            return;
-        }
-        consul_refresh_fail(ctx, DU_ERROR_SOURCE_READ_FAILED);
-        return;
-    }
-
-    ctx.state = .reading;
-    if (!consul_refresh_arm(ctx, true, false)) consul_refresh_fail(ctx, DU_ERROR_SOURCE_READ_FAILED);
-}
-
-fn consul_refresh_drive_read(ctx: *ConsulRefreshCtx) void {
-    while (ctx.response_len < CONSUL_RECV_BUF_SIZE) {
-        const dst = ctx.response_buf + ctx.response_len;
-        const avail = CONSUL_RECV_BUF_SIZE - ctx.response_len;
-        const n = recv(ctx.connection.*.fd, dst, avail, 0);
-        if (n > 0) {
-            ctx.response_len += @intCast(n);
-            continue;
-        }
-        if (n == 0) {
-            consul_refresh_complete(ctx);
-            return;
-        }
-        if (is_retryable_socket_errno(errno_value())) {
-            if (!consul_refresh_arm(ctx, true, false)) consul_refresh_fail(ctx, DU_ERROR_SOURCE_READ_FAILED);
-            return;
-        }
-        consul_refresh_fail(ctx, DU_ERROR_SOURCE_READ_FAILED);
-        return;
-    }
-
-    consul_refresh_fail(ctx, DU_ERROR_SOURCE_READ_FAILED);
-}
-
-fn consul_refresh_write_handler(ev: [*c]core.ngx_event_t) callconv(.c) void {
-    const c = core.castPtr(core.ngx_connection_t, ev.*.data) orelse return;
-    const ctx_cptr = core.castPtr(ConsulRefreshCtx, c.*.data) orelse return;
-    const ctx: *ConsulRefreshCtx = @ptrCast(@alignCast(ctx_cptr));
-
-    if (ev.*.flags.timedout) {
-        ev.*.flags.timedout = false;
-        consul_refresh_fail(ctx, DU_ERROR_SOURCE_READ_FAILED);
-        return;
-    }
-
-    if (ctx.state == .connecting and !consul_refresh_check_connect(ctx)) return;
-    if (ctx.state == .writing) consul_refresh_drive_write(ctx);
-}
-
-fn consul_refresh_read_handler(ev: [*c]core.ngx_event_t) callconv(.c) void {
-    const c = core.castPtr(core.ngx_connection_t, ev.*.data) orelse return;
-    const ctx_cptr = core.castPtr(ConsulRefreshCtx, c.*.data) orelse return;
-    const ctx: *ConsulRefreshCtx = @ptrCast(@alignCast(ctx_cptr));
-
-    if (ev.*.flags.timedout) {
-        ev.*.flags.timedout = false;
-        consul_refresh_fail(ctx, DU_ERROR_SOURCE_READ_FAILED);
-        return;
-    }
-
-    if (ctx.state == .connecting and !consul_refresh_check_connect(ctx)) return;
-    if (ctx.state == .reading) consul_refresh_drive_read(ctx);
-}
-
-// Parse Consul health endpoint JSON and build a {"peers":[...]} JSON string.
 fn consul_peers_json(
     pool: [*c]core.ngx_pool_t,
     consul_body: ngx_str_t,
     lg: [*c]ngx.log.ngx_log_t,
 ) ?ngx_str_t {
     var cj = CJSON.init(pool);
-    const parsed = cj.decode(consul_body) catch {
+    const parsed = cj.decodeStrict(consul_body) catch {
         ngx.log.ngz_log_error(ngx.log.NGX_LOG_ERR, lg, 0, "consul: failed to parse health response JSON\x00", .{});
         return null;
     };
     // Pool-allocated; freed with pool at end of run_consul_refresh_entry.
 
+    if (cjson.cJSON_IsArray(parsed) != 1) return null;
     const n: usize = @intCast(@max(0, cjson.cJSON_GetArraySize(parsed)));
-    const est = 20 + n * 64;
+    const est = 20 + @min(MAX_PEERS_PER_PUT, n) * 96;
     const out = core.castPtr(u8, core.ngx_pnalloc(pool, est)) orelse return null;
     var pos: usize = 0;
 
@@ -2675,7 +2531,7 @@ fn consul_peers_json(
         if (count >= MAX_PEERS_PER_PUT) break;
 
         const svc_node = cjson.cJSON_GetObjectItem(entry, "Service");
-        if (svc_node == core.nullptr(cjson.cJSON)) continue;
+        if (svc_node == core.nullptr(cjson.cJSON)) return null;
 
         // Prefer Service.Address, fall back to Node.Address
         var addr_str: ngx_str_t = ngx_null_str;
@@ -2694,20 +2550,20 @@ fn consul_peers_json(
                 }
             }
         }
-        if (addr_str.len == 0) continue;
+        if (addr_str.len == 0) return null;
 
         const port_node = cjson.cJSON_GetObjectItem(svc_node, "Port");
-        if (port_node == core.nullptr(cjson.cJSON)) continue;
-        const port_val = CJSON.intValue(port_node) orelse continue;
-        if (port_val <= 0 or port_val > 65535) continue;
+        if (port_node == core.nullptr(cjson.cJSON)) return null;
+        const port_val = CJSON.intValue(port_node) orelse return null;
+        if (port_val <= 0 or port_val > 65535) return null;
 
         var peer_addr_buf: [64]u8 = undefined;
         const peer_addr = std.fmt.bufPrint(&peer_addr_buf, "{s}:{d}", .{
             core.slicify(u8, addr_str.data, addr_str.len), @as(u16, @intCast(port_val)),
-        }) catch continue;
+        }) catch return null;
 
         // {"address":"...","weight":1} + comma = peer_addr.len + 24
-        if (pos + peer_addr.len + 25 > est) break;
+        if (pos + peer_addr.len + 25 > est or std.mem.indexOfAny(u8, peer_addr, "\"\\\r\n") != null) return null;
 
         if (!first) {
             out[pos] = ',';
@@ -2752,7 +2608,7 @@ fn run_consul_refresh_entry(entry: *RefreshEntry, lg: [*c]ngx.log.ngx_log_t) voi
 
     if (entry.in_flight) return;
 
-    const pool = core.ngx_create_pool(512 * 1024, lg);
+    const pool = core.ngx_create_pool(8192, lg);
     if (pool == core.nullptr(core.ngx_pool_t)) {
         record_store_error(ducf, DU_ERROR_ALLOCATION_FAILED);
         return;
@@ -2764,95 +2620,32 @@ fn run_consul_refresh_entry(entry: *RefreshEntry, lg: [*c]ngx.log.ngx_log_t) voi
         return;
     };
 
-    const request = consul_build_request(pool, lccf.*.consul_host, path, lccf.*.consul_token) orelse {
+    const name = if (lccf.*.consul_tls_name.len > 0) lccf.*.consul_tls_name else lccf.*.consul_host;
+    const request = consul_build_request(pool, name, path, lccf.*.consul_token) orelse {
         core.ngx_destroy_pool(pool);
         record_store_error(ducf, DU_ERROR_ALLOCATION_FAILED);
         return;
     };
-    const response_buf = core.castPtr(u8, core.ngx_pnalloc(pool, CONSUL_RECV_BUF_SIZE)) orelse {
+    const ctx = core.ngz_pcalloc(ConsulRefreshCtx, pool) orelse {
         core.ngx_destroy_pool(pool);
-        record_store_error(ducf, DU_ERROR_ALLOCATION_FAILED);
-        return;
+        return record_store_error(ducf, DU_ERROR_ALLOCATION_FAILED);
     };
-
-    var addr: sockaddr_in = std.mem.zeroes(sockaddr_in);
-    addr.sin_family = @intCast(AF_INET);
-    addr.sin_port = htons(@intCast(lccf.*.consul_port));
-    if (inet_pton(AF_INET, lccf.*.consul_host.data, &addr.sin_addr) != 1) {
-        core.ngx_destroy_pool(pool);
-        record_store_error(ducf, DU_ERROR_REFRESH_NOT_CONFIGURED);
-        return;
-    }
-
-    const fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (fd < 0) {
-        core.ngx_destroy_pool(pool);
-        record_store_error(ducf, DU_ERROR_SOURCE_READ_FAILED);
-        return;
-    }
-
-    const flags = fcntl(fd, F_GETFL, @as(c_int, 0));
-    if (flags < 0 or fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        _ = close(fd);
-        core.ngx_destroy_pool(pool);
-        record_store_error(ducf, DU_ERROR_SOURCE_READ_FAILED);
-        return;
-    }
-
-    const ngx_conn = http.ngx_get_connection(fd, lg);
-    if (ngx_conn == core.nullptr(core.ngx_connection_t)) {
-        _ = close(fd);
-        core.ngx_destroy_pool(pool);
-        record_store_error(ducf, DU_ERROR_SOURCE_READ_FAILED);
-        return;
-    }
-
-    const ctx_mem_cptr = core.ngz_pcalloc_c(ConsulRefreshCtx, pool) orelse {
-        ngx_close_connection(ngx_conn);
-        core.ngx_destroy_pool(pool);
-        record_store_error(ducf, DU_ERROR_ALLOCATION_FAILED);
-        return;
-    };
-    const ctx_mem: *ConsulRefreshCtx = @ptrCast(@alignCast(ctx_mem_cptr));
-
-    ctx_mem.* = .{
-        .entry = entry,
-        .lccf = lccf,
-        .ducf = ducf,
-        .pool = pool,
-        .connection = ngx_conn,
-        .request = request,
-        .response_buf = response_buf,
-        .response_len = 0,
-        .send_pos = 0,
-        .state = .connecting,
-    };
-
-    ngx_conn.*.log = lg;
-    ngx_conn.*.data = ctx_mem;
-    ngx_conn.*.read.*.log = lg;
-    ngx_conn.*.read.*.handler = consul_refresh_read_handler;
-    ngx_conn.*.write.*.log = lg;
-    ngx_conn.*.write.*.handler = consul_refresh_write_handler;
-
-    entry.ctx = ctx_mem;
+    ctx.* = .{ .entry = entry, .lccf = lccf, .ducf = ducf, .pool = pool };
+    if (!claimRefresh(ctx)) return core.ngx_destroy_pool(pool);
+    entry.ctx = ctx;
     entry.in_flight = true;
-
-    const rc = connect(fd, &addr, @sizeOf(sockaddr_in));
-    if (rc == 0) {
-        ctx_mem.state = .writing;
-        consul_refresh_drive_write(ctx_mem);
-        return;
-    }
-
-    if (errno_value() != EINPROGRESS) {
-        consul_refresh_fail(ctx_mem, DU_ERROR_SOURCE_READ_FAILED);
-        return;
-    }
-
-    if (!consul_refresh_arm(ctx_mem, false, true)) {
-        consul_refresh_fail(ctx_mem, DU_ERROR_SOURCE_READ_FAILED);
-    }
+    ctx.client = fetch.Client.start(pool, .{
+        .wire = request.data[0..request.len],
+        .host = lccf.*.consul_host.data[0..lccf.*.consul_host.len],
+        .port = @intCast(lccf.*.consul_port),
+        .tls = lccf.*.ssl,
+        .tls_name = name.data[0..name.len],
+        .dns = lccf.*.dns,
+        .timeout = CONSUL_TIMEOUT_MS,
+        .max_body = CONSUL_RECV_BUF_SIZE,
+        .data = ctx,
+        .done = consulDone,
+    }) orelse return consulDone(ctx, error.NoMemory);
 }
 
 fn run_refresh_entry(entry: *RefreshEntry, lg: [*c]ngx.log.ngx_log_t) void {
@@ -2888,6 +2681,7 @@ fn dynamic_upstreams_refresh_timer_handler(ev: [*c]core.ngx_event_t) callconv(.c
     if (ev.*.flags.timer_set) {
         event.ngx_event_del_timer(ev);
     }
+    if (ngx_exiting != 0) return;
     const entry = core.castPtr(RefreshEntry, ev.*.data) orelse return;
     const lccf = entry.*.lccf;
     const use_consul = lccf != core.nullptr(dynamic_upstreams_loc_conf) and
@@ -2972,10 +2766,10 @@ fn du_get_active_peers(
     // The reaper only frees draining snapshots when refcount == 0 and
     // pin_readers == 0, which closes the load->refcount ABA hole without
     // reintroducing a request-path mutex.
-    _ = @atomicRmw(c_ulong, &store.pin_readers, .Add, 1, .acq_rel);
-    defer _ = @atomicRmw(c_ulong, &store.pin_readers, .Sub, 1, .acq_rel);
+    _ = @atomicRmw(c_ulong, &store.pin_readers, .Add, 1, .seq_cst);
+    defer _ = @atomicRmw(c_ulong, &store.pin_readers, .Sub, 1, .seq_cst);
 
-    const active_int = @atomicLoad(usize, @as(*const usize, @ptrCast(&store.active)), .acquire);
+    const active_int = @atomicLoad(usize, @as(*const usize, @ptrCast(&store.active)), .seq_cst);
     if (active_int == 0) return core.nullptr(ngx_http_upstream_rr_peers_t);
     const snap: *Snapshot = @ptrFromInt(active_int);
     _ = @atomicRmw(c_ulong, &snap.refcount, .Add, 1, .acq_rel);
@@ -2995,7 +2789,8 @@ fn du_release_generation(
     const prev = @atomicRmw(c_ulong, &snap.refcount, .Sub, 1, .acq_rel);
     if (prev != 1) return; // not last reference — another holder will clean up
 
-    if (snap.draining == 0) return; // still active — should not happen, but safe
+    // After the final decrement another worker can immediately free snap.
+    // Compare addresses against the store instead of dereferencing snap.
 
     // We decremented the last reference on a draining snapshot.
     // Delegate the free to reap_draining (runs under the slab mutex) so that the
@@ -3004,6 +2799,7 @@ fn du_release_generation(
     const shpool = get_shpool(ducf.*.zone) orelse return;
     const store = ducf.*.store;
     if (store == core.nullptr(UpstreamStore)) return;
+    if (@atomicLoad(usize, @as(*const usize, @ptrCast(&store.*.active)), .seq_cst) == generation) return;
     reap_draining(store, shpool);
 }
 
@@ -3119,6 +2915,30 @@ export const ngx_http_dynamic_upstreams_commands = [_]ngx_command_t{
         .set = set_dynamic_upstreams_consul_address,
         .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
         .offset = 0,
+        .post = null,
+    },
+    ngx_command_t{
+        .name = ngx_string("dynamic_upstreams_consul_tls"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_FLAG,
+        .set = conf.ngx_conf_set_flag_slot,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = @offsetOf(dynamic_upstreams_loc_conf, "consul_tls"),
+        .post = null,
+    },
+    ngx_command_t{
+        .name = ngx_string("dynamic_upstreams_consul_tls_name"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
+        .set = conf.ngx_conf_set_str_slot,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = @offsetOf(dynamic_upstreams_loc_conf, "consul_tls_name"),
+        .post = null,
+    },
+    ngx_command_t{
+        .name = ngx_string("dynamic_upstreams_consul_trusted_certificate"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
+        .set = conf.ngx_conf_set_str_slot,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = @offsetOf(dynamic_upstreams_loc_conf, "consul_trusted_certificate"),
         .post = null,
     },
     ngx_command_t{
