@@ -43,56 +43,12 @@ const MAX_JSON_RESPONSE_LEN: usize = 8192;
 const MAX_UPSTREAM_PROBES: usize = 32;
 const MAX_UPSTREAM_NAME_LEN: usize = 127;
 
-const AF_UNSPEC: c_int = 0;
-const SOCK_STREAM: c_int = 1;
-const SOL_SOCKET_C: c_int = 1;
-const SO_RCVTIMEO_C: c_int = 20;
-const SO_SNDTIMEO_C: c_int = 21;
-
-const Timeval = extern struct {
-    tv_sec: i64,
-    tv_usec: i64,
-};
-
-const SockAddr = extern struct {
-    sa_family: u16,
-    sa_data: [14]u8,
-};
-
-const AddrInfo = extern struct {
-    ai_flags: c_int,
-    ai_family: c_int,
-    ai_socktype: c_int,
-    ai_protocol: c_int,
-    ai_addrlen: u32,
-    ai_addr: ?*SockAddr,
-    ai_canonname: [*c]u8,
-    ai_next: ?*AddrInfo,
-};
-
-extern fn socket(domain: c_int, type_: c_int, protocol: c_int) c_int;
-extern fn connect(fd: c_int, addr: *const anyopaque, len: u32) c_int;
-extern fn send(fd: c_int, buf: *const anyopaque, len: usize, flags: c_int) isize;
-extern fn recv(fd: c_int, buf: *anyopaque, len: usize, flags: c_int) isize;
-extern fn close(fd: c_int) c_int;
-extern fn setsockopt(fd: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: u32) c_int;
-extern fn getaddrinfo(node: [*:0]const u8, service: [*:0]const u8, hints: ?*const AddrInfo, res: [*c]?*AddrInfo) c_int;
-extern fn freeaddrinfo(res: ?*AddrInfo) void;
-
-// ── OpenSSL / TLS externs (used for HTTPS probes) ──────────────────────────
-
-const SSL_CTX = opaque {};
-const SSL = opaque {};
-extern fn TLS_client_method() ?*SSL_CTX;
-extern fn SSL_CTX_new(method: ?*SSL_CTX) ?*SSL_CTX;
-extern fn SSL_new(ctx: ?*SSL_CTX) ?*SSL;
-extern fn SSL_set_fd(ssl: ?*SSL, fd: c_int) c_int;
-extern fn SSL_connect(ssl: ?*SSL) c_int;
-extern fn SSL_read(ssl: ?*SSL, buf: [*c]u8, num: c_int) c_int;
-extern fn SSL_write(ssl: ?*SSL, buf: [*c]const u8, num: c_int) c_int;
-extern fn SSL_shutdown(ssl: ?*SSL) c_int;
-extern fn SSL_free(ssl: ?*SSL) void;
-extern fn SSL_CTX_free(ctx: ?*SSL_CTX) void;
+extern var ngx_exiting: ngx_uint_t;
+const fetch = http.fetch;
+var probe_ssl: [*c]ngx.ssl.ngx_ssl_t = null;
+var probe_ca: ngx_str_t = .{};
+var probe_dns: [*c]core.ngx_resolver_t = null;
+var service_job: ProbeJob = .{};
 
 // ── Probe feature flags ─────────────────────────────────────────────────────
 
@@ -246,6 +202,7 @@ const PeerProbeEntry = struct {
     name_len: usize,
     zone: [*c]core.ngx_shm_zone_t,
     timer: core.ngx_event_t,
+    job: ProbeJob,
     match_status_min: ngx_uint_t,
     match_status_max: ngx_uint_t,
     match_body_len: usize,
@@ -262,12 +219,13 @@ const UpstreamProbeEntry = struct {
     host_len: usize,
     path_len: usize,
     flags: u8, // PROBE_FLAG_TLS, PROBE_FLAG_HAS_MATCH
-    host_buf: [MAX_PROBE_HOST_LEN + 1]u8, // null-terminated for getaddrinfo
+    host_buf: [MAX_PROBE_HOST_LEN + 1]u8,
     path_buf: [MAX_PROBE_PATH_LEN]u8,
     name_len: usize,
     name_buf: [MAX_UPSTREAM_NAME_LEN + 1]u8,
     zone: [*c]core.ngx_shm_zone_t,
     timer: core.ngx_event_t,
+    job: ProbeJob,
     match_status_min: ngx_uint_t,
     match_status_max: ngx_uint_t,
     match_body_len: usize,
@@ -582,213 +540,67 @@ fn applyProbeTargetToConf(ups_conf: *healthcheck_ups_conf, raw_target: []const u
 
 // ── Core probe execution ─────────────────────────────────────────────────────
 
-fn performProbeWith(
-    host_cstr: [*:0]const u8,
-    host_slice: []const u8,
-    path_slice: []const u8,
-    port: u16,
-    timeout_ms: ngx_msec_t,
-    use_tls: bool,
-    match_status_min: ngx_uint_t,
-    match_status_max: ngx_uint_t,
-    match_body: []const u8,
-) ProbeResult {
-    var port_buf: [6:0]u8 = @splat(0);
-    const port_slice = std.fmt.bufPrint(&port_buf, "{d}", .{port}) catch return .{ .success = false, .status = 0, .match_status_ok = true, .match_body_ok = true };
-    port_buf[port_slice.len] = 0;
+// One worker-local job per target. Timers are rearmed only after completion.
+const ProbeJob = struct {
+    owner: union(enum) { service, upstream: *UpstreamProbeEntry, peer: *PeerProbeEntry } = .service,
+    pool: [*c]core.ngx_pool_t = null,
+    client: ?*fetch.Client = null,
+    min: usize = 0,
+    max: usize = 0,
+    body: []const u8 = "",
+    request: [1024]u8 = undefined,
 
-    var hints = std.mem.zeroes(AddrInfo);
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-
-    var results: ?*AddrInfo = null;
-    if (getaddrinfo(host_cstr, port_buf[0..port_slice.len :0], &hints, &results) != 0 or results == null) {
-        return .{ .success = false, .status = 0, .match_status_ok = true, .match_body_ok = true };
-    }
-    defer freeaddrinfo(results);
-
-    var request_buf: [1024]u8 = undefined;
-    const request = std.fmt.bufPrint(
-        &request_buf,
-        "GET {s} HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\nUser-Agent: nginz-healthcheck\r\n\r\n",
-        .{ path_slice, host_slice },
-    ) catch return .{ .success = false, .status = 0, .match_status_ok = true, .match_body_ok = true };
-
-    var it = results;
-    while (it) |ai| : (it = ai.ai_next) {
-        if (ai.ai_addr == null) continue;
-
-        const fd = socket(ai.ai_family, if (ai.ai_socktype != 0) ai.ai_socktype else SOCK_STREAM, ai.ai_protocol);
-        if (fd < 0) continue;
-
-        const timeout = Timeval{
-            .tv_sec = @intCast(timeout_ms / 1000),
-            .tv_usec = @intCast((timeout_ms % 1000) * 1000),
-        };
-        _ = setsockopt(fd, SOL_SOCKET_C, SO_RCVTIMEO_C, &timeout, @sizeOf(Timeval));
-        _ = setsockopt(fd, SOL_SOCKET_C, SO_SNDTIMEO_C, &timeout, @sizeOf(Timeval));
-
-        if (connect(fd, ai.ai_addr.?, ai.ai_addrlen) != 0) {
-            _ = close(fd);
-            continue;
-        }
-
-        // TLS handshake if HTTPS target
-        var ssl: ?*SSL = null;
-        if (use_tls) {
-            const method = TLS_client_method();
-            if (method) |m| {
-                const ctx = SSL_CTX_new(m);
-                if (ctx) |c| {
-                    ssl = SSL_new(c);
-                    if (ssl) |s| {
-                        _ = SSL_set_fd(s, fd);
-                        if (SSL_connect(s) != 1) {
-                            SSL_free(s);
-                            SSL_CTX_free(c);
-                            _ = close(fd);
-                            continue;
-                        }
-                    } else {
-                        SSL_CTX_free(c);
-                    }
-                }
-            }
-            if (ssl == null) {
-                _ = close(fd);
-                continue;
-            }
-        }
-
-        var sent_total: usize = 0;
-        while (sent_total < request.len) {
-            var sent: isize = undefined;
-            if (ssl) |s| {
-                sent = @intCast(SSL_write(s, request.ptr + sent_total, @intCast(request.len - sent_total)));
-            } else {
-                sent = send(fd, request.ptr + sent_total, request.len - sent_total, 0);
-            }
-            if (sent <= 0) {
-                if (ssl) |s| {
-                    _ = SSL_shutdown(s);
-                    SSL_free(s);
-                }
-                _ = close(fd);
-                return .{ .success = false, .status = 0, .match_status_ok = true, .match_body_ok = true };
-            }
-            sent_total += @intCast(sent);
-        }
-
-        var response_buf: [4096]u8 = undefined;
-        const received: isize = if (ssl) |s|
-            @intCast(SSL_read(s, &response_buf, @intCast(response_buf.len)))
-        else
-            recv(fd, &response_buf, response_buf.len, 0);
-
-        if (received <= 0) {
-            if (ssl) |s| {
-                _ = SSL_shutdown(s);
-                SSL_free(s);
-            }
-            _ = close(fd);
-            return .{ .success = false, .status = 0, .match_status_ok = true, .match_body_ok = true };
-        }
-
-        const received_slice = response_buf[0..@intCast(received)];
-        if (ssl) |s| {
-            _ = SSL_shutdown(s);
-            SSL_free(s);
-        }
-        _ = close(fd);
-
-        if (!std.mem.startsWith(u8, received_slice, "HTTP/")) {
-            return .{ .success = false, .status = 0, .match_status_ok = true, .match_body_ok = true };
-        }
-
-        const first_space = std.mem.indexOfScalar(u8, received_slice, ' ') orelse {
-            return .{ .success = false, .status = 0, .match_status_ok = true, .match_body_ok = true };
-        };
-        const second_space_rel = std.mem.indexOfScalar(u8, received_slice[first_space + 1 ..], ' ') orelse {
-            return .{ .success = false, .status = 0, .match_status_ok = true, .match_body_ok = true };
-        };
-        const status_slice = received_slice[first_space + 1 .. first_space + 1 + second_space_rel];
-        const status = std.fmt.parseInt(ngx_uint_t, status_slice, 10) catch {
-            return .{ .success = false, .status = 0, .match_status_ok = true, .match_body_ok = true };
-        };
-
-        // Evaluate match rules
-        var match_ok_status = true;
-        var match_ok_body = true;
-
-        if (match_status_min > 0 and match_status_max > 0) {
-            match_ok_status = status >= match_status_min and status <= match_status_max;
-        }
-
-        if (match_body.len > 0) {
-            // Find the body (after \r\n\r\n)
-            const header_end = std.mem.indexOf(u8, received_slice, "\r\n\r\n");
-            if (header_end) |he| {
-                const body = received_slice[he + 4 ..];
-                match_ok_body = std.mem.indexOf(u8, body, match_body) != null;
-            } else {
-                match_ok_body = false;
-            }
-        }
-
-        const base_success = status >= 200 and status < 400;
-        const success = base_success and match_ok_status and match_ok_body;
-        return .{ .success = success, .status = status, .match_status_ok = match_ok_status, .match_body_ok = match_ok_body };
+    fn startEntry(self: *ProbeJob, entry: anytype) void {
+        self.start(&entry.timer, entry.host_buf[0..entry.host_len], entry.path_buf[0..entry.path_len], entry.port, entry.timeout_ms, entry.flags, entry.match_status_min, entry.match_status_max, entry.match_body_buf[0..entry.match_body_len]);
     }
 
-    return .{ .success = false, .status = 0, .match_status_ok = true, .match_body_ok = true };
-}
-
-fn performActiveProbe() ProbeResult {
-    if (!healthcheck_probe_enabled or healthcheck_probe_host_len == 0) {
-        return .{ .success = true, .status = 0, .match_status_ok = true, .match_body_ok = true };
+    fn start(self: *ProbeJob, timer: *core.ngx_event_t, host: []const u8, path: []const u8, port: u16, timeout: usize, flags: u8, min: usize, max: usize, body: []const u8) void {
+        if (ngx_exiting != 0) return;
+        self.min = min;
+        self.max = max;
+        self.body = body;
+        self.pool = core.ngx_create_pool(4096, timer.log) orelse return done(self, error.NoMemory);
+        const wire = std.fmt.bufPrint(&self.request, "GET {s} HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\nUser-Agent: nginz-healthcheck\r\n\r\n", .{ path, host }) catch return done(self, error.TooLarge);
+        const tls = flags & PROBE_FLAG_TLS != 0;
+        if (tls and probe_ssl == null) return done(self, error.TLS);
+        self.client = fetch.Client.start(self.pool, .{ .host = host, .port = port, .wire = wire, .dns = probe_dns, .tls = if (tls) probe_ssl else null, .timeout = timeout, .max_body = if (body.len == 0) 0 else 4096, .prefix_only = true, .data = self, .done = done }) orelse return done(self, error.NoMemory);
     }
-    var host_cstr_buf: [MAX_PROBE_HOST_LEN + 1]u8 = @splat(0);
-    @memcpy(host_cstr_buf[0..healthcheck_probe_host_len], healthcheck_probe_host_buf[0..healthcheck_probe_host_len]);
-    return performProbeWith(
-        host_cstr_buf[0..healthcheck_probe_host_len :0],
-        healthcheck_probe_host_buf[0..healthcheck_probe_host_len],
-        healthcheck_probe_path_buf[0..healthcheck_probe_path_len],
-        healthcheck_probe_port,
-        healthcheck_probe_timeout_ms,
-        (healthcheck_probe_flags & PROBE_FLAG_TLS) != 0,
-        healthcheck_probe_match_status_min,
-        healthcheck_probe_match_status_max,
-        healthcheck_probe_match_body_buf[0..healthcheck_probe_match_body_len],
-    );
-}
 
-fn performUpstreamProbe(entry: *const UpstreamProbeEntry) ProbeResult {
-    return performProbeWith(
-        entry.host_buf[0..entry.host_len :0],
-        entry.host_buf[0..entry.host_len],
-        entry.path_buf[0..entry.path_len],
-        entry.port,
-        entry.timeout_ms,
-        (entry.flags & PROBE_FLAG_TLS) != 0,
-        entry.match_status_min,
-        entry.match_status_max,
-        entry.match_body_buf[0..entry.match_body_len],
-    );
-}
+    fn cancel(self: *ProbeJob) void {
+        if (self.client) |c| c.cancel();
+        self.client = null;
+        if (self.pool != null) core.ngx_destroy_pool(self.pool);
+        self.pool = null;
+    }
 
-fn performPeerProbe(entry: *const PeerProbeEntry) ProbeResult {
-    return performProbeWith(
-        entry.host_buf[0..entry.host_len :0],
-        entry.host_buf[0..entry.host_len],
-        entry.path_buf[0..entry.path_len],
-        entry.port,
-        entry.timeout_ms,
-        (entry.flags & PROBE_FLAG_TLS) != 0,
-        entry.match_status_min,
-        entry.match_status_max,
-        entry.match_body_buf[0..entry.match_body_len],
-    );
-}
+    fn done(data: *anyopaque, response: fetch.Failure!fetch.Response) void {
+        const self: *ProbeJob = @ptrCast(@alignCast(data));
+        var result = ProbeResult{ .success = false, .status = 0, .match_status_ok = true, .match_body_ok = true };
+        if (response) |res| {
+            result.status = res.status;
+            result.match_status_ok = self.min == 0 or (res.status >= self.min and res.status <= self.max);
+            result.match_body_ok = self.body.len == 0 or std.mem.indexOf(u8, res.body, self.body) != null;
+            result.success = res.status >= 200 and res.status < 400 and result.match_status_ok and result.match_body_ok;
+        } else |_| {}
+        self.client = null;
+        self.cancel();
+        if (ngx_exiting != 0) return;
+        switch (self.owner) {
+            .service => {
+                recordProbeResult(result);
+                scheduleNextProbe(healthcheck_probe_interval_ms);
+            },
+            .upstream => |entry| {
+                recordUpstreamProbeResult(entry, result);
+                event.ngx_event_add_timer(&entry.timer, entry.interval_ms);
+            },
+            .peer => |entry| {
+                recordPeerProbeResult(entry, result);
+                event.ngx_event_add_timer(&entry.timer, entry.interval_ms);
+            },
+        }
+    }
+};
 
 // ── Probe result recording ───────────────────────────────────────────────────
 
@@ -1156,30 +968,6 @@ fn readinessFromSnapshot(snapshot: healthcheck_snapshot) bool {
 
 // ── Active probe scheduling (service-level) ──────────────────────────────────
 
-fn maybeRunActiveProbe() void {
-    if (!healthcheck_probe_enabled) return;
-
-    const store = getStore() orelse return;
-    const shpool = getShpool() orelse return;
-    const now = getCurrentTimeMs();
-
-    var should_probe = false;
-    shm.ngx_shmtx_lock(&shpool.*.mutex);
-    const last_seen = if (store.*.probe_last_started_ms > store.*.probe_last_checked_ms)
-        store.*.probe_last_started_ms
-    else
-        store.*.probe_last_checked_ms;
-    if (store.*.probe_last_checked_ms == 0 or now - last_seen >= @as(i64, @intCast(healthcheck_probe_interval_ms))) {
-        store.*.probe_enabled = 1;
-        store.*.probe_last_started_ms = now;
-        should_probe = true;
-    }
-    shm.ngx_shmtx_unlock(&shpool.*.mutex);
-
-    if (!should_probe) return;
-    recordProbeResult(performActiveProbe());
-}
-
 fn scheduleNextProbe(delay_ms: ngx_msec_t) void {
     event.ngx_event_add_timer(&probe_timer_event, delay_ms);
 }
@@ -1201,8 +989,7 @@ fn healthcheck_probe_timer_handler(ev: [*c]core.ngx_event_t) callconv(.c) void {
         }
     }
 
-    recordProbeResult(performActiveProbe());
-    scheduleNextProbe(healthcheck_probe_interval_ms);
+    service_job.start(&probe_timer_event, healthcheck_probe_host_buf[0..healthcheck_probe_host_len], healthcheck_probe_path_buf[0..healthcheck_probe_path_len], healthcheck_probe_port, healthcheck_probe_timeout_ms, healthcheck_probe_flags, healthcheck_probe_match_status_min, healthcheck_probe_match_status_max, healthcheck_probe_match_body_buf[0..healthcheck_probe_match_body_len]);
 }
 
 // ── Per-upstream probe timer ─────────────────────────────────────────────────
@@ -1224,9 +1011,8 @@ fn upstream_probe_timer_handler(ev: [*c]core.ngx_event_t) callconv(.c) void {
         }
     }
 
-    const result = performUpstreamProbe(entry);
-    recordUpstreamProbeResult(entry, result);
-    event.ngx_event_add_timer(&entry.timer, entry.interval_ms);
+    entry.job.owner = .{ .upstream = entry };
+    entry.job.startEntry(entry);
 }
 
 // ── Per-peer probe timer handler ─────────────────────────────────────────────
@@ -1240,9 +1026,8 @@ fn peer_probe_timer_handler(ev: [*c]core.ngx_event_t) callconv(.c) void {
         return;
     })));
 
-    const result = performPeerProbe(entry);
-    recordPeerProbeResult(entry, result);
-    event.ngx_event_add_timer(&entry.timer, entry.interval_ms);
+    entry.job.owner = .{ .peer = entry };
+    entry.job.startEntry(entry);
 }
 
 // ── JSON response helpers ────────────────────────────────────────────────────
@@ -1286,7 +1071,6 @@ export fn ngx_http_healthcheck_status_handler(r: [*c]ngx_http_request_t) callcon
     const lccf = core.castPtr(healthcheck_loc_conf, conf.ngx_http_get_module_loc_conf(r, &ngx_http_healthcheck_module)) orelse return NGX_DECLINED;
     if (lccf.*.status_enabled != 1) return NGX_DECLINED;
 
-    maybeRunActiveProbe();
     const snapshot = readStoreSnapshot();
     const ready = readinessFromSnapshot(snapshot);
     const health_pct: u64 = if (snapshot.total_requests > 0)
@@ -1425,7 +1209,6 @@ export fn ngx_http_healthcheck_readiness_handler(r: [*c]ngx_http_request_t) call
     const lccf = core.castPtr(healthcheck_loc_conf, conf.ngx_http_get_module_loc_conf(r, &ngx_http_healthcheck_module)) orelse return NGX_DECLINED;
     if (lccf.*.readiness_enabled != 1) return NGX_DECLINED;
 
-    maybeRunActiveProbe();
     const snapshot = readStoreSnapshot();
     if (readinessFromSnapshot(snapshot)) {
         return sendJsonResponse(r, "{\"status\":\"ready\"}", 200);
@@ -1751,7 +1534,8 @@ fn ngx_conf_set_health_upstream_peer_probe(cf: [*c]ngx_conf_t, cmd: [*c]ngx_comm
     const idx = peer_probe_count;
     peer_probe_count += 1;
     const entry = &peer_probes[idx];
-    entry.* = std.mem.zeroes(PeerProbeEntry);
+    @memset(std.mem.asBytes(entry), 0);
+    entry.job = .{};
 
     // Parse probe target
     var port: u16 = 0;
@@ -1841,7 +1625,6 @@ fn buildPrometheusLine(buf: []u8, pos: *usize, metric: []const u8, value: anytyp
 }
 
 export fn ngx_http_healthcheck_metrics_handler(r: [*c]ngx_http_request_t) callconv(.c) ngx_int_t {
-    maybeRunActiveProbe();
     const snapshot = readStoreSnapshot();
 
     var buf: [MAX_JSON_RESPONSE_LEN]u8 = undefined;
@@ -1944,6 +1727,9 @@ fn ngx_http_healthcheck_variable(
 
 fn preconfiguration(cf: [*c]ngx_conf_t) callconv(.c) ngx_int_t {
     _ = cf;
+    probe_ssl = null;
+    probe_ca = .{};
+    probe_dns = null;
     // Reset per-config-cycle globals before directive parsing starts.
     // The master process parses reloads in-place; any pointer or option left
     // here would otherwise be inherited by new workers after its cycle pool is
@@ -1972,6 +1758,29 @@ fn preconfiguration(cf: [*c]ngx_conf_t) callconv(.c) ngx_int_t {
     peer_probe_count = 0;
     peer_probe_index_ready = false;
     @memset(peer_probe_index_slots[0..], 0);
+    return NGX_OK;
+}
+
+fn setProbeCA(cf: [*c]ngx_conf_t, _: [*c]ngx_command_t, _: ?*anyopaque) callconv(.c) [*c]u8 {
+    var i: ngx_uint_t = 1;
+    const arg = ngx.array.ngx_array_next(ngx_str_t, cf.*.args, &i) orelse return conf.NGX_CONF_ERROR;
+    if (probe_ca.len != 0 or arg.*.len == 0) return configError(cf, "invalid or duplicate health_probe_trusted_certificate");
+    probe_ca = arg.*;
+    return conf.NGX_CONF_OK;
+}
+
+fn configureTransport(cf: [*c]ngx_conf_t) ngx_int_t {
+    if (!healthcheck_probe_enabled and upstream_probe_count == 0 and peer_probe_count == 0 and probe_ca.len == 0) return NGX_OK;
+    const clcf = core.castPtr(http.ngx_http_core_loc_conf_t, conf.ngx_http_conf_get_module_loc_conf(cf, &ngx_http_core_module)) orelse return NGX_ERROR;
+    probe_dns = fetch.resolver(cf, clcf.*.resolver);
+    var tls = healthcheck_probe_flags & PROBE_FLAG_TLS != 0 or probe_ca.len != 0;
+    for (upstream_probes[0..upstream_probe_count]) |*p| tls = tls or p.flags & PROBE_FLAG_TLS != 0;
+    for (peer_probes[0..peer_probe_count]) |*p| tls = tls or p.flags & PROBE_FLAG_TLS != 0;
+    if (tls) {
+        probe_ssl = core.ngz_pcalloc(ngx.ssl.ngx_ssl_t, cf.*.pool) orelse return NGX_ERROR;
+        if (!ngx.ssl.configure_verified_client(cf, probe_ssl)) return NGX_ERROR;
+        if (probe_ca.len != 0 and !ngx.ssl.add_trusted_certificate(cf, probe_ssl, &probe_ca)) return NGX_ERROR;
+    }
     return NGX_OK;
 }
 
@@ -2009,9 +1818,9 @@ fn postconfiguration(cf: [*c]ngx_conf_t) callconv(.c) ngx_int_t {
 
     // Iterate upstream {} blocks; create a named shm zone for each with a probe.
     const umcf_ptr = conf.ngx_http_conf_get_module_main_conf(cf, &ngx_http_upstream_module);
-    const umcf = core.castPtr(http.ngx_http_upstream_main_conf_t, umcf_ptr) orelse return NGX_OK;
+    const umcf = core.castPtr(http.ngx_http_upstream_main_conf_t, umcf_ptr) orelse return configureTransport(cf);
 
-    if (umcf.*.upstreams.elts == null) return NGX_OK;
+    if (umcf.*.upstreams.elts == null) return configureTransport(cf);
     const uscfp = @as([*][*c]http.ngx_http_upstream_srv_conf_t, @ptrCast(@alignCast(umcf.*.upstreams.elts)));
 
     for (0..umcf.*.upstreams.nelts) |i| {
@@ -2029,7 +1838,8 @@ fn postconfiguration(cf: [*c]ngx_conf_t) callconv(.c) ngx_int_t {
         upstream_probe_count += 1;
 
         const entry = &upstream_probes[idx];
-        entry.* = std.mem.zeroes(UpstreamProbeEntry);
+        @memset(std.mem.asBytes(entry), 0);
+        entry.job = .{};
         entry.interval_ms = ups_conf.*.probe_interval_ms;
         entry.timeout_ms = ups_conf.*.probe_timeout_ms;
         entry.fail_threshold = ups_conf.*.probe_fail_threshold;
@@ -2071,7 +1881,7 @@ fn postconfiguration(cf: [*c]ngx_conf_t) callconv(.c) ngx_int_t {
         entry.zone = zone;
     }
 
-    return NGX_OK;
+    return configureTransport(cf);
 }
 
 fn healthcheck_init_process(cycle: [*c]core.ngx_cycle_t) callconv(.c) ngx_int_t {
@@ -2127,6 +1937,9 @@ fn healthcheck_init_process(cycle: [*c]core.ngx_cycle_t) callconv(.c) ngx_int_t 
 }
 
 fn healthcheck_exit_process(_: [*c]core.ngx_cycle_t) callconv(.c) void {
+    service_job.cancel();
+    for (upstream_probes[0..upstream_probe_count]) |*entry| entry.job.cancel();
+    for (peer_probes[0..peer_probe_count]) |*entry| entry.job.cancel();
     if (probe_timer_event.flags.timer_set) {
         event.ngx_event_del_timer(&probe_timer_event);
     }
@@ -2161,6 +1974,14 @@ export const ngx_http_healthcheck_module_ctx = ngx_http_module_t{
 };
 
 export const ngx_http_healthcheck_commands = [_]ngx_command_t{
+    ngx_command_t{
+        .name = ngx_string("health_probe_trusted_certificate"),
+        .type = conf.NGX_HTTP_MAIN_CONF | conf.NGX_CONF_TAKE1,
+        .set = setProbeCA,
+        .conf = conf.NGX_HTTP_MAIN_CONF_OFFSET,
+        .offset = 0,
+        .post = null,
+    },
     // ── location {} directives ──────────────────────────────────────────────
     ngx_command_t{
         .name = ngx_string("health_status"),

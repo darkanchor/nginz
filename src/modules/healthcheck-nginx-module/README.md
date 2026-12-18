@@ -59,7 +59,8 @@ That remaining work belongs at the integration boundary with `upstream-balancer`
 | `health_metrics` | — | — | Enable Prometheus-format metrics endpoint |
 | `health_probe` | `http[s]://host:port/path` | — | Service-level probe target |
 | `health_probe_interval` | `<time>` | `5000ms` | Probe interval |
-| `health_probe_timeout` | `<time>` | `1000ms` | Socket send/recv timeout |
+| `health_probe_trusted_certificate` | `<pem-file>` at `http` | system roots | Add a CA bundle for all HTTPS probes |
+| `health_probe_timeout` | `<time>` | `1000ms` | Total probe deadline |
 | `health_probe_fails` | `<count>` | `2` | Consecutive failures to go unhealthy |
 | `health_probe_passes` | `<count>` | `1` | Consecutive successes to recover |
 | `health_probe_slow_start` | `<time>` | `0` (disabled) | Recovery ramp duration |
@@ -73,7 +74,7 @@ That remaining work belongs at the integration boundary with `upstream-balancer`
 |---|---|---|---|
 | `health_upstream_probe` | `http[s]://host:port/path` | — | Per-upstream probe target |
 | `health_upstream_probe_interval` | `<time>` | `5000ms` | Probe interval |
-| `health_upstream_probe_timeout` | `<time>` | `1000ms` | Socket timeout |
+| `health_upstream_probe_timeout` | `<time>` | `1000ms` | Total probe deadline |
 | `health_upstream_probe_fails` | `<count>` | `2` | Fail threshold |
 | `health_upstream_probe_passes` | `<count>` | `1` | Pass threshold |
 | `health_upstream_probe_slow_start` | `<time>` | `0` | Recovery ramp |
@@ -160,11 +161,36 @@ This phase adds recovery depth and operator-facing polish:
 
 The probing/visibility parts of this phase are largely implemented. The routing/control parts are still pending because they depend on other milestone-2 modules.
 
+### Probe transport
+
+Probe timers run on worker 0. Status and readiness requests read the shared
+snapshot. One timeout covers DNS, connect, TLS, send and response reads.
+Configure nginx `resolver` in `http` for DNS targets. Without it the client
+uses nameservers from `/etc/resolv.conf` at configuration time. A numeric
+address or `localhost` (IPv4 loopback) needs no DNS lookup.
+
+**HTTPS migration**. Older probes accepted unverified certificates. All three
+probe types now verify the chain against system roots and match the DNS name
+or IP in the URL. Use the certificate's name in the target and install your
+private CA before upgrading. A handshake failure counts as status `0`.
+
+```nginx
+# In http, alongside server blocks
+health_probe_trusted_certificate /etc/nginx/probe-ca.pem;
+server {
+    listen 127.0.0.1:8081;
+    location /health {
+        health_status;
+        health_probe https://app.example.org:443/health;
+        health_probe_timeout 1s;
+    }
+}
+```
+
 ### Limitations
 
 - **No direct peer marking yet**: probe failures are observable and can exclude peers through `upstream-balancer`, but the module does not mark nginx upstream peers `down` directly.
 - **Readiness remains service-level**: upstream and peer probe failures do not automatically flip `/ready` unless the service-level probe itself fails.
-- **Best-effort timeout scope**: probe timeout currently covers connect/send/receive at the socket layer used by the module, not a richer nginx-native async probe engine.
 - **Reload/restart reset**: shared-memory probe state resets when zones are recreated.
 
 ## Next-Term Roadmap
@@ -211,4 +237,4 @@ Revisit whether service readiness should remain purely service-probe-driven once
 
 ### Engineering Audit Verdict (2026-07-12)
 
-**Verdict: S0 RELOAD LIFETIME FIXED; S1 PROBE I/O OPEN.** Preconfiguration now resets every service-probe option, fixed buffer, event-channel pointer, zone descriptor, and upstream/peer registry before a new cycle is parsed. Removing directives therefore restores defaults instead of inheriting retired-cycle state, with a unit regression covering the reset and the 37-case focused reload/probe suite green. TLS peer verification, event-driven probe I/O, explicit event-zone naming, and hard failure/telemetry beyond the fixed probe capacities remain S1 work.
+**Verdict: S0 RELOAD LIFETIME FIXED; S1 PROBE I/O VERIFIED.** Preconfiguration now resets every service-probe option, fixed buffer, event-channel pointer, zone descriptor, and upstream/peer registry before a new cycle is parsed. Removing directives therefore restores defaults instead of inheriting retired-cycle state, with a unit regression covering the reset and the 37-case focused reload/probe suite green. `tests/healthcheck/transport.test.js` covers private trust, peer mismatch, unknown trust and single-worker progress during DNS and read stalls. Capacity telemetry remains open.

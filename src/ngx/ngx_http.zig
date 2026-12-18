@@ -1,3 +1,4 @@
+pub const fetch = @import("ngx_fetch.zig");
 const std = @import("std");
 const ngx = @import("ngx.zig");
 const nginx = @import("nginx.zig");

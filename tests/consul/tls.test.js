@@ -1,3 +1,4 @@
+import { privateCA } from "../private-ca.js";
 import { test, expect } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -8,22 +9,10 @@ test("Consul HTTPS verifies private trust, peer name and read deadlines", async 
   const dir = mkdtempSync(join(import.meta.dir, "tls-"));
   let endpoint;
   try {
-    function openssl(...args) {
-      const result = Bun.spawnSync(["openssl", ...args], { cwd: dir });
-      if (result.exitCode) throw new Error(result.stderr.toString());
-    }
-    openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-      "-nodes", "-days", "1", "-subj", "/CN=Test CA", "-keyout", "ca.key", "-out", "ca.pem");
-    openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-      "-nodes", "-subj", "/CN=consul.test", "-keyout", "server.key", "-out", "server.csr");
-    writeFileSync(join(dir, "san"), "subjectAltName=DNS:consul.test\n");
-    openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
-      "-CAcreateserial", "-out", "server.pem", "-days", "1", "-extfile", "san");
-
     const requests = [];
     endpoint = Bun.serve({
       hostname: "127.0.0.1", port: 0,
-      tls: { key: Bun.file(join(dir, "server.key")), cert: Bun.file(join(dir, "server.pem")) },
+      tls: privateCA(dir, "consul.test"),
       async fetch(req) {
         requests.push(req.headers.get("host"));
         if (req.headers.get("x-consul-token") === "slow") await Bun.sleep(500);
