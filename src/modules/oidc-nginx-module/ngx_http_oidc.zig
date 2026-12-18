@@ -35,14 +35,10 @@ const ngx_null_str = ngx.string.ngx_null_str;
 const ngx_sprintf = ngx.string.ngx_sprintf;
 const NArray = ngx.array.NArray;
 const NList = ngx.list.NList;
-const NChain = buf.NChain;
 const ngx_table_elt_t = ngx.hash.ngx_table_elt_t;
 const NSSL_AES_256_GCM = ssl.NSSL_AES_256_GCM;
 
 const PAGE_SIZE = 4096;
-extern var ngx_pagesize: ngx_uint_t;
-extern var ngx_http_upstream_module: ngx_module_t;
-
 // Constants for redirect
 const NGX_HTTP_MOVED_TEMPORARILY: ngx_uint_t = 302;
 
@@ -56,36 +52,6 @@ extern fn RSA_free(r: ?*ssl.RSA) void;
 extern fn RSA_set0_key(r: ?*ssl.RSA, n: ?*ssl.BIGNUM, e: ?*ssl.BIGNUM, d: ?*ssl.BIGNUM) c_int;
 extern fn EVP_PKEY_new() ?*ssl.EVP_PKEY;
 extern fn EVP_PKEY_set1_RSA(pkey: ?*ssl.EVP_PKEY, key: ?*ssl.RSA) c_int;
-extern fn getaddrinfo(node: [*:0]const u8, service: [*:0]const u8, hints: ?*const std.posix.addrinfo, res: *?*std.posix.addrinfo) c_int;
-extern fn freeaddrinfo(res: ?*std.posix.addrinfo) void;
-extern fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
-extern fn connect(fd: c_int, addr: ?*const std.posix.sockaddr, len: std.posix.socklen_t) c_int;
-extern fn send(fd: c_int, buf: [*c]const u8, len: usize, flags: c_int) isize;
-extern fn recv(fd: c_int, buf: [*c]u8, len: usize, flags: c_int) isize;
-extern fn close(fd: c_int) c_int;
-const OpenSslCtx = opaque {};
-const OpenSslConn = opaque {};
-extern fn TLS_client_method() ?*const anyopaque;
-extern fn SSL_CTX_new(method: ?*const anyopaque) ?*OpenSslCtx;
-extern fn SSL_CTX_free(ctx: ?*OpenSslCtx) void;
-extern fn SSL_CTX_set_default_verify_paths(ctx: ?*OpenSslCtx) c_int;
-extern fn SSL_CTX_set_verify(ctx: ?*OpenSslCtx, mode: c_int, callback: ?*anyopaque) void;
-extern fn SSL_new(ctx: ?*OpenSslCtx) ?*OpenSslConn;
-extern fn SSL_free(conn: ?*OpenSslConn) void;
-extern fn SSL_set_fd(conn: ?*OpenSslConn, fd: c_int) c_int;
-extern fn SSL_ctrl(conn: ?*OpenSslConn, cmd: c_int, larg: c_long, parg: ?*anyopaque) c_long;
-extern fn SSL_set1_host(conn: ?*OpenSslConn, name: [*:0]const u8) c_int;
-extern fn SSL_connect(conn: ?*OpenSslConn) c_int;
-extern fn SSL_get_verify_result(conn: ?*const OpenSslConn) c_long;
-extern fn SSL_write(conn: ?*OpenSslConn, data: *const anyopaque, len: c_int) c_int;
-extern fn SSL_read(conn: ?*OpenSslConn, data: *anyopaque, len: c_int) c_int;
-const CFile = opaque {};
-extern fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*CFile;
-extern fn fread(ptr: ?*anyopaque, size: usize, nmemb: usize, stream: ?*CFile) usize;
-extern fn fseek(stream: ?*CFile, offset: c_long, whence: c_int) c_int;
-extern fn ftell(stream: ?*CFile) c_long;
-extern fn fclose(stream: ?*CFile) c_int;
-
 // Constants
 const STATE_SIZE = 32;
 const NONCE_SIZE = 32;
@@ -97,11 +63,6 @@ const DISCOVERY_CACHE_TTL_SEC: i64 = 300;
 const JWKS_CACHE_TTL_SEC: i64 = 300;
 const CLAIM_TIME_SKEW_SEC: i64 = 30;
 const MAX_METADATA_RESPONSE_SIZE: usize = 1024 * 1024;
-const SSL_VERIFY_PEER_C: c_int = 1;
-const SSL_CTRL_SET_TLSEXT_HOSTNAME_C: c_int = 55;
-const TLSEXT_NAMETYPE_HOST_NAME_C: c_long = 0;
-const X509_V_OK_C: c_long = 0;
-
 fn timingSafeTokenEql(a: []const u8, b: []const u8) bool {
     const token_hex_len = STATE_SIZE * 2;
     if (a.len != token_hex_len or b.len != token_hex_len) return false;
@@ -109,88 +70,6 @@ fn timingSafeTokenEql(a: []const u8, b: []const u8) bool {
 }
 
 // Headers to pass through from upstream
-const oidc_pass_headers = [_]ngx_str_t{
-    ngx.string.ngx_null_str,
-};
-
-const oidc_hide_headers = [_]ngx_str_t{
-    ngx.string.ngx_null_str,
-};
-
-var oidc_last_error_buf: [128]u8 = undefined;
-var oidc_last_error_len: usize = 0;
-
-fn setOidcLastError(msg: []const u8) void {
-    const len = @min(msg.len, oidc_last_error_buf.len);
-    @memcpy(oidc_last_error_buf[0..len], msg[0..len]);
-    oidc_last_error_len = len;
-}
-
-fn oidcLastError() []const u8 {
-    if (oidc_last_error_len == 0) return "OIDC internal error";
-    return oidc_last_error_buf[0..oidc_last_error_len];
-}
-
-fn extractHttpResponseBody(response: []u8) ?[]u8 {
-    const header_end = std.mem.indexOf(u8, response, "\r\n\r\n") orelse {
-        setOidcLastError("missing response header terminator");
-        return null;
-    };
-    const status_end = std.mem.indexOf(u8, response, "\r\n") orelse {
-        setOidcLastError("missing status line terminator");
-        return null;
-    };
-    const status_line = response[0..status_end];
-    if (!std.mem.startsWith(u8, status_line, "HTTP/1.1 200") and !std.mem.startsWith(u8, status_line, "HTTP/1.0 200")) {
-        setOidcLastError("non-200 response");
-        return null;
-    }
-    return response[header_end + 4 ..];
-}
-
-fn fetchHttpsBody(pool: [*c]ngx_pool_t, fd: c_int, host: []const u8, request: []const u8) ?[]u8 {
-    const allocator = core.poolAllocator(pool);
-    const ctx = SSL_CTX_new(TLS_client_method()) orelse return null;
-    defer SSL_CTX_free(ctx);
-    if (SSL_CTX_set_default_verify_paths(ctx) != 1) return null;
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER_C, null);
-
-    const conn = SSL_new(ctx) orelse return null;
-    defer SSL_free(conn);
-    if (SSL_set_fd(conn, fd) != 1) return null;
-
-    const host_z = allocator.dupeSentinel(u8, host, 0) catch return null;
-    defer allocator.free(host_z);
-    if (SSL_ctrl(conn, SSL_CTRL_SET_TLSEXT_HOSTNAME_C, TLSEXT_NAMETYPE_HOST_NAME_C, host_z.ptr) != 1) return null;
-    if (SSL_set1_host(conn, host_z.ptr) != 1) return null;
-    if (SSL_connect(conn) != 1 or SSL_get_verify_result(conn) != X509_V_OK_C) {
-        setOidcLastError("TLS certificate verification failed");
-        return null;
-    }
-
-    var sent: usize = 0;
-    while (sent < request.len) {
-        const chunk_len: c_int = @intCast(@min(request.len - sent, @as(usize, std.math.maxInt(c_int))));
-        const wrote = SSL_write(conn, request.ptr + sent, chunk_len);
-        if (wrote <= 0) return null;
-        sent += @intCast(wrote);
-    }
-
-    var response = std.ArrayList(u8).initCapacity(allocator, 4096) catch return null;
-    // The response buffer is owned by the request pool and backs the returned body.
-    var chunk: [4096]u8 = undefined;
-    while (true) {
-        const n = SSL_read(conn, &chunk, chunk.len);
-        if (n <= 0) break;
-        if (response.items.len + @as(usize, @intCast(n)) > MAX_METADATA_RESPONSE_SIZE) {
-            setOidcLastError("metadata response too large");
-            return null;
-        }
-        response.appendSlice(allocator, chunk[0..@intCast(n)]) catch return null;
-    }
-    return extractHttpResponseBody(response.items);
-}
-
 const oidc_jwks_key = extern struct {
     kid: ngx_str_t,
     n: ngx_str_t,
@@ -226,17 +105,14 @@ const oidc_loc_conf = extern struct {
     // AES cipher context (initialized on first use)
     aes: ?*NSSL_AES_256_GCM,
 
-    // Upstream config for token endpoint
-    ups: http.ngx_http_upstream_conf_t,
-};
-
-// Token exchange state
-const token_exchange_state = enum(ngx_uint_t) {
-    PENDING,
-    READING_HEADERS,
-    READING_BODY,
-    SUCCESS,
-    FAILED,
+    generation: usize,
+    discovery_job: ?*Job,
+    keys_job: ?*Job,
+    threads: ?*core.ngx_thread_pool_t,
+    tls: [*c]ssl.ngx_ssl_t,
+    dns: [*c]core.ngx_resolver_t,
+    trusted_certificate: ngx_str_t,
+    metadata_timeout: ngx_msec_t,
 };
 
 // Request context
@@ -255,16 +131,17 @@ const oidc_request_ctx = extern struct {
     code_verifier: ngx_str_t,
     original_uri: ngx_str_t,
 
-    // Token exchange state
-    token_state: token_exchange_state,
-    token_response: [*c]ngx_chain_t,
-    http_status: http.ngx_http_status_t,
-
-    // Body reading state (for reading body in process_header)
-    content_length: isize,
-    body_received: usize,
-    body_buf: [*c]u8,
-    body_capacity: usize,
+    stage: Stage,
+    job: ?*Job,
+    prev: ?*oidc_request_ctx,
+    next: ?*oidc_request_ctx,
+    request: [*c]ngx_http_request_t,
+    resume_event: core.ngx_event_t,
+    token_body: ngx_str_t,
+    token_status: usize,
+    generation: usize,
+    failed: bool,
+    timed_out: bool,
 
     pending_cookies: [MAX_PENDING_COOKIES]ngx_str_t,
     pending_cookie_count: ngx_uint_t,
@@ -481,150 +358,10 @@ fn cleanupMetadata(data: ?*anyopaque) callconv(.c) void {
     clearOwnedMetadata(lccf);
 }
 
-fn fetchUrlBody(pool: [*c]ngx_pool_t, url: []const u8) ?[]u8 {
-    const allocator = core.poolAllocator(pool);
-    if (std.mem.indexOf(u8, url, "://") == null) {
-        const path_z = allocator.dupeSentinel(u8, url, 0) catch return null;
-        defer allocator.free(path_z);
-
-        const mode = "rb";
-        const file = fopen(path_z.ptr, mode) orelse {
-            setOidcLastError("fopen failed");
-            return null;
-        };
-        defer _ = fclose(file);
-
-        if (fseek(file, 0, 2) != 0) {
-            setOidcLastError("fseek end failed");
-            return null;
-        }
-        const size = ftell(file);
-        if (size < 0 or size > MAX_METADATA_RESPONSE_SIZE) {
-            setOidcLastError("invalid metadata file size");
-            return null;
-        }
-        if (fseek(file, 0, 0) != 0) {
-            setOidcLastError("fseek start failed");
-            return null;
-        }
-
-        const body = allocator.alloc(u8, @intCast(size)) catch return null;
-        const read_n = fread(body.ptr, 1, body.len, file);
-        if (read_n != body.len) {
-            setOidcLastError("fread short read");
-            return null;
-        }
-        return body;
-    }
-
-    const parsed_host = get_host(ngx_str_t{ .len = url.len, .data = @constCast(url.ptr) });
-
-    const host_slice = core.slicify(u8, parsed_host.host.data, parsed_host.host.len);
-    const path_slice = core.slicify(u8, parsed_host.path.data, parsed_host.path.len);
-    const host_z = allocator.dupeSentinel(u8, host_slice, 0) catch return null;
-    defer allocator.free(host_z);
-
-    var port_buf: [16]u8 = undefined;
-    const port_slice = std.fmt.bufPrint(&port_buf, "{d}", .{parsed_host.port}) catch return null;
-    const port_z = allocator.dupeSentinel(u8, port_slice, 0) catch return null;
-    defer allocator.free(port_z);
-
-    var hints: std.posix.addrinfo = .{
-        .flags = .{ .NUMERICSERV = true },
-        .family = std.posix.AF.UNSPEC,
-        .socktype = std.posix.SOCK.STREAM,
-        .protocol = std.posix.IPPROTO.TCP,
-        .canonname = null,
-        .addr = null,
-        .addrlen = 0,
-        .next = null,
-    };
-    var res: ?*std.posix.addrinfo = null;
-    if (getaddrinfo(host_z.ptr, port_z.ptr, &hints, &res) != 0) {
-        setOidcLastError("getaddrinfo failed");
-        return null;
-    }
-    defer if (res) |addr| freeaddrinfo(addr);
-
-    var fd: c_int = -1;
-    var it = res;
-    while (it) |addr| : (it = addr.next) {
-        fd = socket(addr.family, addr.socktype, addr.protocol);
-        if (fd < 0) continue;
-        if (connect(fd, addr.addr, addr.addrlen) == 0) break;
-        _ = close(fd);
-        fd = -1;
-    }
-    if (fd < 0) {
-        setOidcLastError("connect failed");
-        return null;
-    }
-    defer _ = close(fd);
-
-    const request = allocator.print("GET {s} HTTP/1.1\r\nHost: {s}\r\nAccept: application/json\r\nConnection: close\r\n\r\n", .{ path_slice, host_slice }) catch return null;
-    defer allocator.free(request);
-
-    if (parsed_host.ssl) return fetchHttpsBody(pool, fd, host_slice, request);
-
-    var sent: usize = 0;
-    while (sent < request.len) {
-        const wrote = send(fd, request.ptr + sent, request.len - sent, 0);
-        if (wrote <= 0) {
-            setOidcLastError("send failed");
-            return null;
-        }
-        sent += @intCast(wrote);
-    }
-
-    var response = std.ArrayList(u8).initCapacity(allocator, 4096) catch return null;
-    // The response buffer is owned by the request pool and backs the returned body.
-
-    var chunk: [4096]u8 = undefined;
-    while (true) {
-        const n = recv(fd, &chunk[0], chunk.len, 0);
-        if (n < 0) {
-            setOidcLastError("recv failed");
-            return null;
-        }
-        if (n == 0) break;
-        if (response.items.len + @as(usize, @intCast(n)) > MAX_METADATA_RESPONSE_SIZE) {
-            setOidcLastError("metadata response too large");
-            return null;
-        }
-        response.appendSlice(allocator, chunk[0..@intCast(n)]) catch return null;
-    }
-    return extractHttpResponseBody(response.items);
-}
-
 fn endpointTransportAllowed(value: []const u8, allow_insecure_http: bool) bool {
     if (std.mem.indexOf(u8, value, "://") == null) return true; // local metadata/JWKS file
     if (std.mem.startsWith(u8, value, "https://")) return true;
     return allow_insecure_http and std.mem.startsWith(u8, value, "http://");
-}
-
-fn loadDiscoveryMetadata(pool: [*c]ngx_pool_t, lccf: *oidc_loc_conf, force_refresh: bool) bool {
-    if (lccf.discovery_url.len == 0) return false;
-
-    const now = time(null);
-    if (!force_refresh and
-        lccf.discovery_loaded_at > 0 and
-        now - lccf.discovery_loaded_at < DISCOVERY_CACHE_TTL_SEC and
-        lccf.issuer.len > 0 and
-        lccf.authorization_endpoint.len > 0 and
-        lccf.token_endpoint.len > 0 and
-        lccf.jwks_uri.len > 0)
-    {
-        return true;
-    }
-
-    const discovery_url = core.slicify(u8, lccf.discovery_url.data, lccf.discovery_url.len);
-    if (!endpointTransportAllowed(discovery_url, lccf.allow_insecure_http == 1)) {
-        setOidcLastError("insecure discovery transport is disabled");
-        return false;
-    }
-    const body = fetchUrlBody(pool, discovery_url) orelse return false;
-
-    return updateDiscoveryMetadata(pool, lccf, body, now);
 }
 
 fn jsonStringField(object: [*c]cjson.cJSON, name: [:0]const u8) ?[]const u8 {
@@ -635,26 +372,21 @@ fn jsonStringField(object: [*c]cjson.cJSON, name: [:0]const u8) ?[]const u8 {
 fn updateDiscoveryMetadata(pool: [*c]ngx_pool_t, lccf: *oidc_loc_conf, body: []const u8, now: i64) bool {
     var cj = CJSON.init(pool);
     const doc = cj.decodeStrict(ngx_string(body)) catch {
-        setOidcLastError("discovery json parse failed");
         return false;
     };
     if (CJSON.objValue(doc) == null) {
-        setOidcLastError("discovery json parse failed");
         return false;
     }
     const fields = [_][:0]const u8{ "issuer", "authorization_endpoint", "token_endpoint", "jwks_uri" };
     var values: [fields.len][]const u8 = undefined;
     for (fields, 0..) |field, i| {
         values[i] = jsonStringField(doc, field) orelse {
-            setOidcLastError("discovery missing required fields");
             return false;
         };
         if (values[i].len == 0) {
-            setOidcLastError("discovery missing required fields");
             return false;
         }
         if (i > 0 and !endpointTransportAllowed(values[i], lccf.allow_insecure_http == 1)) {
-            setOidcLastError("insecure OIDC metadata endpoint is disabled");
             return false;
         }
     }
@@ -675,28 +407,9 @@ fn updateDiscoveryMetadata(pool: [*c]ngx_pool_t, lccf: *oidc_loc_conf, body: []c
     lccf.jwks_uri = owned[3];
     committed = true;
     lccf.metadata_pool = cache_pool;
+    lccf.generation +%= 1;
     lccf.discovery_loaded_at = now;
     return true;
-}
-
-fn loadJwksKeys(pool: [*c]ngx_pool_t, lccf: *oidc_loc_conf, force_refresh: bool) bool {
-    if (lccf.jwks_uri.len == 0 and !loadDiscoveryMetadata(pool, lccf, force_refresh)) {
-        return false;
-    }
-
-    const now = time(null);
-    if (!force_refresh and
-        lccf.jwks_loaded_at > 0 and
-        now - lccf.jwks_loaded_at < JWKS_CACHE_TTL_SEC and
-        lccf.jwks_key_count > 0)
-    {
-        return true;
-    }
-
-    const jwks_uri = core.slicify(u8, lccf.jwks_uri.data, lccf.jwks_uri.len);
-    const body = fetchUrlBody(pool, jwks_uri) orelse return false;
-
-    return updateJwksKeys(pool, lccf, body, now);
 }
 
 fn updateJwksKeys(pool: [*c]ngx_pool_t, lccf: *oidc_loc_conf, body: []const u8, now: i64) bool {
@@ -754,23 +467,10 @@ fn updateJwksKeys(pool: [*c]ngx_pool_t, lccf: *oidc_loc_conf, body: []const u8, 
     return lccf.jwks_key_count > 0;
 }
 
-fn findJwksKey(pool: [*c]ngx_pool_t, lccf: *oidc_loc_conf, kid: []const u8, allow_refresh: bool) ?*oidc_jwks_key {
-    if (!loadJwksKeys(pool, lccf, false)) return null;
-
-    var idx: usize = 0;
-    while (idx < lccf.jwks_key_count) : (idx += 1) {
-        const cached_kid = core.slicify(u8, lccf.jwks_keys[idx].kid.data, lccf.jwks_keys[idx].kid.len);
-        if (std.mem.eql(u8, cached_kid, kid)) return &lccf.jwks_keys[idx];
+fn findJwksKey(lccf: *oidc_loc_conf, kid: []const u8) ?*oidc_jwks_key {
+    for (lccf.jwks_keys[0..lccf.jwks_key_count]) |*key| {
+        if (std.mem.eql(u8, key.kid.data[0..key.kid.len], kid)) return key;
     }
-
-    if (!allow_refresh or !loadJwksKeys(pool, lccf, true)) return null;
-
-    idx = 0;
-    while (idx < lccf.jwks_key_count) : (idx += 1) {
-        const cached_kid = core.slicify(u8, lccf.jwks_keys[idx].kid.data, lccf.jwks_keys[idx].kid.len);
-        if (std.mem.eql(u8, cached_kid, kid)) return &lccf.jwks_keys[idx];
-    }
-
     return null;
 }
 
@@ -1031,14 +731,6 @@ fn generateCodeChallenge(pool: [*c]ngx_pool_t, code_verifier: []const u8) ?ngx_s
 // Authorization Redirect
 // ============================================================================
 
-fn ensureOidcMetadataReady(pool: [*c]ngx_pool_t, lccf: *oidc_loc_conf) bool {
-    if (lccf.discovery_url.len == 0 or lccf.client_id.len == 0 or lccf.redirect_uri.len == 0 or lccf.cookie_secret.len == 0) {
-        return false;
-    }
-
-    return loadDiscoveryMetadata(pool, lccf, false);
-}
-
 fn sendRedirect(r: [*c]ngx_http_request_t, location: ngx_str_t) ngx_int_t {
     // Add Location header to headers_out list and set location pointer
     var headers = NList(ngx_table_elt_t).init0(&r.*.headers_out.headers);
@@ -1152,10 +844,6 @@ fn buildAuthorizationUrl(
 }
 
 fn redirectToAuthorization(r: [*c]ngx_http_request_t, lccf: *oidc_loc_conf, rctx: *oidc_request_ctx) ngx_int_t {
-    if (!ensureOidcMetadataReady(r.*.pool, lccf)) {
-        return sendError(r, 500, "OIDC discovery metadata unavailable");
-    }
-
     // Generate state and nonce
     const state = generateRandomHex(r.*.pool, STATE_SIZE) orelse return NGX_ERROR;
     const nonce = generateRandomHex(r.*.pool, NONCE_SIZE) orelse return NGX_ERROR;
@@ -1306,6 +994,7 @@ fn get_port(p0: [*c]u8, p1: [*c]u8) ?u16 {
     while (@intFromPtr(p) < @intFromPtr(p1)) : (p += 1) {
         if (p.* >= '0' and p.* <= '9') {
             d = d * 10 + p.* - '0';
+            if (d > 65535) return null;
             continue;
         }
         if (p.* == '/') {
@@ -1384,7 +1073,8 @@ fn build_token_request(
     const host = get_host(lccf.*.token_endpoint);
 
     // Build POST body
-    const body_max_len: usize = 2048;
+    const body_max_len: usize = 256 + rctx.*.state.len + lccf.*.redirect_uri.len * 3 +
+        lccf.*.client_id.len + lccf.*.client_secret.len + rctx.*.code_verifier.len;
     const body_buf = core.castPtr(u8, core.ngx_pnalloc(r.*.pool, body_max_len)) orelse return null;
 
     var write: [*c]u8 = body_buf;
@@ -1411,7 +1101,7 @@ fn build_token_request(
     const body_len = core.ngz_len(body_buf, write);
 
     // Build HTTP request
-    const req_max_len: usize = body_len + 512;
+    const req_max_len: usize = body_len + 512 + host.path.len + host.host.len;
     const req_buf = core.castPtr(u8, core.ngx_pnalloc(r.*.pool, req_max_len)) orelse return null;
 
     write = req_buf;
@@ -1430,313 +1120,250 @@ fn build_token_request(
     return ngx_str_t{ .len = req_len, .data = req_buf };
 }
 
-fn oidc_upstream_create_request(r: [*c]ngx_http_request_t) callconv(.c) ngx_int_t {
-    const rctx = core.castPtr(
-        oidc_request_ctx,
-        r.*.ctx[ngx_http_oidc_module.ctx_index],
-    ) orelse return http.NGX_HTTP_INTERNAL_SERVER_ERROR;
+const fetch = http.fetch;
+const Stage = enum(u8) { initial, discovery, token, keys };
 
-    const req = build_token_request(r, rctx) orelse return http.NGX_HTTP_INTERNAL_SERVER_ERROR;
+// Only metadata is shared. A callback POST belongs to exactly one request.
+// Job storage never refers into the first waiter's pool or a replaceable cache.
+const Job = struct {
+    pool: [*c]ngx_pool_t,
+    loc: *oidc_loc_conf,
+    generation: usize,
+    kind: Stage,
+    head: ?*oidc_request_ctx = null,
+    client: ?*fetch.Client = null,
+    task: core.ngx_thread_task_t = .{},
+    path: [*:0]const u8 = undefined,
+    bytes: []u8 = &.{},
+    size: ?usize = null,
 
-    var chain = NChain.init(r.*.pool);
-    var out = ngx_chain_t{
-        .buf = core.nullptr(ngx_buf_t),
-        .next = core.nullptr(ngx_chain_t),
-    };
-    const last = chain.allocStr(req, &out) catch return http.NGX_HTTP_INTERNAL_SERVER_ERROR;
-
-    rctx.*.token_state = .PENDING;
-    if (r.*.upstream.*.request_bufs == core.nullptr(ngx_chain_t)) {
-        last.*.buf.*.flags.last_buf = true;
-        last.*.buf.*.flags.last_in_chain = true;
-    }
-    last.*.next = r.*.upstream.*.request_bufs;
-    r.*.upstream.*.request_bufs = last;
-
-    r.*.upstream.*.flags.header_sent = false;
-    r.*.upstream.*.flags.request_sent = false;
-    r.*.header_hash = 1;
-
-    return NGX_OK;
-}
-
-fn oidc_upstream_process_status(r: [*c]ngx_http_request_t) callconv(.c) ngx_int_t {
-    const rctx = core.castPtr(
-        oidc_request_ctx,
-        r.*.ctx[ngx_http_oidc_module.ctx_index],
-    ) orelse return NGX_ERROR;
-
-    const u = r.*.upstream;
-    const rc = http.ngx_http_parse_status_line(r, &u.*.buffer, &rctx.*.http_status);
-
-    if (rc == NGX_AGAIN) return rc;
-    if (rc == NGX_ERROR) return rc;
-
-    if (u.*.state != core.nullptr(http.ngx_http_upstream_state_t) and u.*.state.*.status == 0) {
-        u.*.state.*.status = rctx.*.http_status.code;
-    }
-
-    u.*.headers_in.status_n = rctx.*.http_status.code;
-    const len = core.ngz_len(rctx.*.http_status.start, rctx.*.http_status.end);
-    u.*.headers_in.status_line.len = len;
-
-    if (core.castPtr(u8, core.ngx_pnalloc(r.*.pool, len))) |data| {
-        core.ngz_memcpy(data, rctx.*.http_status.start, len);
-        u.*.headers_in.status_line.data = data;
-
-        // Initialize body reading state
-        rctx.*.token_state = .READING_HEADERS;
-        rctx.*.content_length = -1;
-        rctx.*.body_received = 0;
-        rctx.*.body_buf = core.nullptr(u8);
-        rctx.*.body_capacity = 0;
-
-        u.*.process_header = oidc_upstream_process_header;
-        return oidc_upstream_process_header(r);
-    }
-
-    return NGX_ERROR;
-}
-
-fn oidc_upstream_process_header(r: [*c]ngx_http_request_t) callconv(.c) ngx_int_t {
-    const rctx = core.castPtr(
-        oidc_request_ctx,
-        r.*.ctx[ngx_http_oidc_module.ctx_index],
-    ) orelse return NGX_ERROR;
-
-    const u = r.*.upstream;
-
-    // Phase 1: Parse HTTP headers
-    if (rctx.*.token_state == .READING_HEADERS) {
-        while (true) {
-            const rc = http.ngx_http_parse_header_line(r, &u.*.buffer, 1);
-            switch (rc) {
-                NGX_OK => {
-                    // Check for Content-Length header
-                    const key_slice = core.slicify(u8, r.*.header_name_start, core.ngz_len(r.*.header_name_start, r.*.header_name_end));
-                    if (std.ascii.eqlIgnoreCase(key_slice, "content-length")) {
-                        const val_slice = core.slicify(u8, r.*.header_start, core.ngz_len(r.*.header_start, r.*.header_end));
-                        rctx.*.content_length = std.fmt.parseInt(isize, val_slice, 10) catch -1;
-                    }
-                    continue;
-                },
-                NGX_AGAIN => return rc,
-                http.NGX_HTTP_PARSE_HEADER_DONE => {
-                    // Headers done, start reading body
-                    rctx.*.token_state = .READING_BODY;
-
-                    // Allocate body buffer
-                    const body_size: usize = if (rctx.*.content_length > 0)
-                        @intCast(rctx.*.content_length)
-                    else
-                        4096; // Default buffer size
-
-                    rctx.*.body_buf = core.castPtr(u8, core.ngx_pnalloc(r.*.pool, body_size)) orelse return NGX_ERROR;
-                    rctx.*.body_capacity = body_size;
-                    rctx.*.body_received = 0;
-
-                    // Check if there's body data already in the buffer
-                    const remaining = core.ngz_len(u.*.buffer.pos, u.*.buffer.last);
-                    if (remaining > 0) {
-                        const to_copy = @min(remaining, rctx.*.body_capacity);
-                        @memcpy(rctx.*.body_buf[0..to_copy], core.slicify(u8, u.*.buffer.pos, to_copy));
-                        rctx.*.body_received = to_copy;
-                        u.*.buffer.pos += to_copy;
-                    }
-
-                    // Check if we have the complete body
-                    if (rctx.*.content_length >= 0 and rctx.*.body_received >= @as(usize, @intCast(rctx.*.content_length))) {
-                        return process_token_response_and_setup_redirect(r, rctx);
-                    }
-
-                    // Need more data
-                    return NGX_AGAIN;
-                },
-                else => return http.NGX_HTTP_UPSTREAM_INVALID_HEADER,
-            }
+    fn unlink(self: *Job) void {
+        switch (self.kind) {
+            .discovery => self.loc.discovery_job = null,
+            .keys => self.loc.keys_job = null,
+            else => {},
         }
     }
 
-    // Phase 2: Read body
-    if (rctx.*.token_state == .READING_BODY) {
-        // Read available data from buffer
-        const available = core.ngz_len(u.*.buffer.pos, u.*.buffer.last);
-        if (available > 0) {
-            const space_left = rctx.*.body_capacity - rctx.*.body_received;
-            const to_copy = @min(available, space_left);
-            if (to_copy > 0) {
-                @memcpy(rctx.*.body_buf[rctx.*.body_received..][0..to_copy], core.slicify(u8, u.*.buffer.pos, to_copy));
-                rctx.*.body_received += to_copy;
-                u.*.buffer.pos += to_copy;
-            }
+    fn detach(data: ?*anyopaque) callconv(.c) void {
+        const ctx: *oidc_request_ctx = @ptrCast(@alignCast(data.?));
+        ngx.event.ngz_delete_posted_event(&ctx.resume_event);
+        const self = ctx.job orelse return;
+        if (ctx.prev) |p| p.next = ctx.next else self.head = ctx.next;
+        if (ctx.next) |n| n.prev = ctx.prev;
+        ctx.job = null;
+        if (self.head != null) return;
+        // A running file task owns its buffers until it posts completion.
+        // It remains joinable, even if the original waiter disconnected.
+        if (self.client) |client| {
+            client.cancel();
+            self.unlink();
+            core.ngx_destroy_pool(self.pool);
         }
+    }
 
-        // Check if we have the complete body
-        if (rctx.*.content_length >= 0 and rctx.*.body_received >= @as(usize, @intCast(rctx.*.content_length))) {
-            return process_token_response_and_setup_redirect(r, rctx);
+    fn start(r: [*c]ngx_http_request_t, ctx: *oidc_request_ctx, kind: Stage) ngx_int_t {
+        const lc = ctx.lccf;
+        if (ctx.request == null) {
+            const cleanup = core.ngx_pool_cleanup_add(r.*.pool, 0) orelse return NGX_ERROR;
+            cleanup.*.handler = detach;
+            cleanup.*.data = ctx;
+            ctx.request = r;
+            ctx.resume_event = .{ .handler = resumeRequest, .data = ctx, .log = r.*.connection.*.log };
         }
+        const shared = switch (kind) {
+            .discovery => lc.*.discovery_job,
+            .keys => lc.*.keys_job,
+            else => null,
+        };
+        const job = shared orelse create(r, ctx, kind) orelse return NGX_ERROR;
+        ctx.job = job;
+        ctx.stage = kind;
+        ctx.prev = null;
+        ctx.next = job.head;
+        if (job.head) |h| h.prev = ctx;
+        job.head = ctx;
 
-        // Need more data
+        r.*.write_event_handler = http.ngx_http_request_empty_handler;
+        if (r == r.*.main and r.*.stream == null and r.*.connection.*.quic == null and
+            r.*.read_event_handler == http.ngx_http_block_reading and !r.*.flags1.reading_body and !r.*.flags1.discard_body)
+        {
+            r.*.read_event_handler = http.ngx_http_test_reading;
+            if (http.ngx_handle_read_event(r.*.connection.*.read, 0) != NGX_OK) return NGX_ERROR;
+        }
         return NGX_AGAIN;
     }
 
-    return NGX_ERROR;
+    fn create(r: [*c]ngx_http_request_t, ctx: *oidc_request_ctx, kind: Stage) ?*Job {
+        const lc = ctx.lccf;
+        const url = switch (kind) {
+            .discovery => lc.*.discovery_url,
+            .keys => lc.*.jwks_uri,
+            .token => lc.*.token_endpoint,
+            .initial => unreachable,
+        };
+        const value = url.data[0..url.len];
+        if (url.len == 0 or !endpointTransportAllowed(value, lc.*.allow_insecure_http == 1) or std.mem.indexOfAny(u8, value, "\r\n\x00") != null) return null;
+        const pool = core.ngx_create_pool(PAGE_SIZE, lc.*.config_pool.*.log) orelse return null;
+        var posted = false;
+        defer if (!posted) core.ngx_destroy_pool(pool);
+        const job = core.ngz_pcalloc(Job, pool) orelse return null;
+        job.* = .{ .pool = pool, .loc = lc, .kind = kind, .generation = lc.*.generation };
+        const alloc = core.poolAllocator(pool);
+        if (std.mem.indexOf(u8, value, "://") == null) {
+            if (kind == .token) return null;
+            job.path = alloc.dupeSentinel(u8, value, 0) catch return null;
+            job.bytes = alloc.alloc(u8, MAX_METADATA_RESPONSE_SIZE + 1) catch return null;
+            job.task.ctx = job;
+            job.task.handler = readFile;
+            job.task.event = .{ .data = job, .log = pool.*.log, .handler = fileReady };
+            if (core.ngx_thread_task_post(lc.*.threads, &job.task) != NGX_OK) return null;
+        } else {
+            const target = get_host(url);
+            const host = alloc.dupe(u8, target.host.data[0..target.host.len]) catch return null;
+            const wire = if (kind == .token) blk: {
+                const request = build_token_request(r, ctx) orelse return null;
+                break :blk request.data[0..request.len];
+            } else alloc.print("GET {s} HTTP/1.1\r\nHost: {s}\r\nAccept: application/json\r\nConnection: close\r\n\r\n", .{ target.path.data[0..target.path.len], host }) catch return null;
+            if (target.ssl and lc.*.tls == null) return null;
+            job.client = fetch.Client.start(pool, .{ .host = host, .port = target.port, .wire = wire, .tls = if (target.ssl) lc.*.tls else null, .dns = lc.*.dns, .timeout = if (kind == .token) 60000 else lc.*.metadata_timeout, .max_body = MAX_METADATA_RESPONSE_SIZE, .data = job, .done = complete }) orelse return null;
+        }
+        posted = true;
+        switch (kind) {
+            .discovery => lc.*.discovery_job = job,
+            .keys => lc.*.keys_job = job,
+            else => {},
+        }
+        return job;
+    }
+
+    // This is the only code that runs off the event loop. No nginx pool,
+    // request, JSON or cache access is safe on the file thread.
+    fn readFile(data: ?*anyopaque, _: [*c]ngx.log.ngx_log_t) callconv(.c) void {
+        const self: *Job = @ptrCast(@alignCast(data.?));
+        const fd = std.c.open(self.path, .{ .NONBLOCK = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+        if (fd < 0) return;
+        defer _ = std.c.close(fd);
+        var used: usize = 0;
+        while (used < self.bytes.len) {
+            const n = std.c.read(fd, self.bytes.ptr + used, self.bytes.len - used);
+            if (n < 0) return;
+            if (n == 0) {
+                self.size = used;
+                return;
+            }
+            used += @intCast(n);
+        }
+    }
+
+    fn fileReady(ev: [*c]core.ngx_event_t) callconv(.c) void {
+        const self: *Job = @ptrCast(@alignCast(ev.*.data.?));
+        const size = self.size orelse return complete(self, error.IO);
+        complete(self, .{ .status = 200, .body = self.bytes[0..size] });
+    }
+
+    fn complete(data: *anyopaque, result: fetch.Failure!fetch.Response) void {
+        const self: *Job = @ptrCast(@alignCast(data));
+        defer core.ngx_destroy_pool(self.pool);
+        self.unlink();
+        const lc = self.loc;
+        var ok = false;
+        var timed_out = false;
+        if (result) |res| {
+            if (self.generation == lc.generation and self.head != null) {
+                ok = switch (self.kind) {
+                    .discovery => res.status == 200 and updateDiscoveryMetadata(self.pool, lc, res.body, time(null)),
+                    .keys => res.status == 200 and updateJwksKeys(self.pool, lc, res.body, time(null)),
+                    .token => blk: {
+                        const ctx = self.head.?;
+                        if (res.status != 200 and (res.status < 400 or res.status >= 500)) break :blk false;
+                        ctx.token_body = poolString(ctx.request.*.pool, res.body) orelse break :blk false;
+                        ctx.token_status = res.status;
+                        break :blk true;
+                    },
+                    .initial => unreachable,
+                };
+            }
+        } else |err| timed_out = err == error.Timeout;
+        while (self.head) |ctx| {
+            self.head = ctx.next;
+            ctx.job = null;
+            ctx.next = null;
+            ctx.prev = null;
+            ctx.failed = !ok;
+            ctx.timed_out = timed_out;
+            ctx.generation = lc.generation;
+            ngx.event.ngz_post_event(&ctx.resume_event);
+        }
+    }
+
+    fn resumeRequest(ev: [*c]core.ngx_event_t) callconv(.c) void {
+        const ctx: *oidc_request_ctx = @ptrCast(@alignCast(ev.*.data.?));
+        const r = ctx.request;
+        const c = r.*.connection;
+        if (r.*.read_event_handler == http.ngx_http_test_reading) r.*.read_event_handler = http.ngx_http_block_reading;
+        r.*.write_event_handler = http.ngx_http_core_run_phases;
+        http.ngx_http_core_run_phases(r);
+        http.ngx_http_run_posted_requests(c);
+    }
+};
+
+fn needsKeys(pool: [*c]ngx_pool_t, lc: *oidc_loc_conf, token: []const u8) bool {
+    const dot = std.mem.indexOfScalar(u8, token, '.') orelse return false;
+    const header = parseIdTokenHeader(pool, token[0..dot]) orelse return false;
+    if (!std.mem.eql(u8, header.alg.data[0..header.alg.len], "RS256")) return false;
+    return lc.jwks_loaded_at == 0 or time(null) - lc.jwks_loaded_at >= JWKS_CACHE_TTL_SEC or findJwksKey(lc, header.kid.data[0..header.kid.len]) == null;
 }
 
 fn process_token_response_and_setup_redirect(r: [*c]ngx_http_request_t, rctx: [*c]oidc_request_ctx) ngx_int_t {
-    const body = ngx_str_t{
-        .data = rctx.*.body_buf,
-        .len = rctx.*.body_received,
-    };
-
+    const body = rctx.*.token_body;
     if (body.len == 0) {
-        return setup_error_response(r, 502, "Empty token response");
+        return sendError(r, 502, "Empty token response");
     }
 
     // Parse JSON response
     var cj = CJSON.init(r.*.pool);
     const json = cj.decode(body) catch {
-        return setup_error_response(r, 502, "Invalid token response JSON");
+        return sendError(r, 502, "Invalid token response JSON");
     };
 
     // Check for error in response
     if (CJSON.query(json, "$.error")) |_| {
-        return setup_error_response(r, 400, "IdP returned error");
+        return sendError(r, 400, "IdP returned error");
     }
 
     // Extract id_token
     const id_token_node = CJSON.query(json, "$.id_token") orelse {
-        return setup_error_response(r, 502, "No id_token in response");
+        return sendError(r, 502, "No id_token in response");
     };
 
     const id_token = CJSON.stringValue(id_token_node) orelse {
-        return setup_error_response(r, 502, "Invalid id_token");
+        return sendError(r, 502, "Invalid id_token");
     };
+
+    if (rctx.*.token_status != 200) return sendError(r, 502, "IdP returned error");
+    if (rctx.*.stage == .token and needsKeys(r.*.pool, rctx.*.lccf, id_token.data[0..id_token.len])) {
+        return Job.start(r, rctx, .keys);
+    }
 
     // Parse JWT and extract claims
     const claims = validateIdToken(r.*.pool, rctx.*.lccf, core.slicify(u8, id_token.data, id_token.len), rctx.*.nonce) orelse {
-        return setup_error_response(r, 400, "Failed to validate id_token");
+        return sendError(r, 400, "Failed to validate id_token");
     };
 
     // Create session with real claims
     const session_created = createSessionFromClaims(r, rctx.*.lccf, rctx, claims);
     if (!session_created) {
-        return setup_error_response(r, 500, "Failed to create session");
+        return sendError(r, 500, "Failed to create session");
     }
 
     // Clear state cookie
     _ = queueHttpCookie(r, rctx, "oidc_state", ngx_str_t{ .len = 0, .data = core.nullptr(u8) }, 0, false);
 
-    rctx.*.token_state = .SUCCESS;
-
-    // Setup 302 redirect response - this will be sent when nginx calls send_header
-    // Our header filter will add the session cookies
-    //
-    // IMPORTANT: We must set both status_n and status_line in u->headers_in
-    // because ngx_http_upstream_send_response copies both to r->headers_out
-    const u = r.*.upstream;
-    u.*.headers_in.status_n = NGX_HTTP_MOVED_TEMPORARILY;
-    u.*.headers_in.status_line = ngx_string("302 Moved Temporarily");
-    u.*.headers_in.content_length_n = 0;
-
-    r.*.headers_out.status = NGX_HTTP_MOVED_TEMPORARILY;
-    r.*.headers_out.content_length_n = 0;
-
-    // Add Location header to r->headers_out (this won't be overwritten)
-    var headers = NList(ngx_table_elt_t).init0(&r.*.headers_out.headers);
-    const h = headers.append() catch return NGX_ERROR;
-    h.*.hash = 1;
-    h.*.key = ngx_string("Location");
-    h.*.value = rctx.*.original_uri;
-    h.*.lowcase_key = @constCast("location");
-    r.*.headers_out.location = h;
-
-    // Return NGX_OK - nginx will now call send_header with our 302 response
-    // Our header filter will add the session cookies
-    return NGX_OK;
+    return sendRedirect(r, rctx.*.original_uri);
 }
 
-fn setup_error_response(r: [*c]ngx_http_request_t, status: ngx_uint_t, message: []const u8) ngx_int_t {
-    const u = r.*.upstream;
-    const data = core.castPtr(u8, core.ngx_pnalloc(r.*.pool, message.len)) orelse return NGX_ERROR;
-    @memcpy(core.slicify(u8, data, message.len), message);
-
-    const status_line = switch (status) {
-        400 => ngx_string("400 Bad Request"),
-        500 => ngx_string("500 Internal Server Error"),
-        502 => ngx_string("502 Bad Gateway"),
-        else => ngx_string("500 Internal Server Error"),
-    };
-
-    u.*.buffer.pos = data;
-    u.*.buffer.last = data + message.len;
-    u.*.length = 0;
-    u.*.headers_in.status_n = status;
-    u.*.headers_in.status_line = status_line;
-    u.*.headers_in.content_length_n = @intCast(message.len);
-    r.*.headers_out.status = status;
-    r.*.headers_out.content_type = ngx_string("text/plain");
-    r.*.headers_out.content_type_len = 10;
-    r.*.headers_out.content_length_n = @intCast(message.len);
-    return NGX_OK;
-}
-
-fn oidc_upstream_input_filter_init(ctx: ?*anyopaque) callconv(.c) ngx_int_t {
-    if (core.castPtr(ngx_http_request_t, ctx)) |r| {
-        const u = r.*.upstream;
-        u.*.length = u.*.headers_in.content_length_n;
-    }
-    return NGX_OK;
-}
-
-fn oidc_upstream_input_filter(ctx: ?*anyopaque, bytes: isize) callconv(.c) ngx_int_t {
-    const r = core.castPtr(ngx_http_request_t, ctx) orelse return NGX_ERROR;
-    const u = r.*.upstream;
-    const b = &u.*.buffer;
-
-    if (bytes > 0) {
-        var ll: [*c][*c]ngx_chain_t = &u.*.out_bufs;
-        while (ll.* != core.nullptr(ngx_chain_t)) {
-            ll = &ll.*.*.next;
-        }
-
-        if (buf.ngx_chain_get_free_buf(r.*.pool, &u.*.free_bufs)) |cl| {
-            cl.*.buf.*.flags.flush = true;
-            cl.*.buf.*.flags.memory = true;
-
-            const last = b.*.last;
-            cl.*.buf.*.pos = last;
-            b.*.last += @intCast(bytes);
-            cl.*.buf.*.last = b.*.last;
-            cl.*.buf.*.tag = u.*.output.tag;
-
-            ll.* = cl;
-        } else {
-            return NGX_ERROR;
-        }
-    }
-
-    if (u.*.length > 0) {
-        u.*.length -= @min(u.*.length, bytes);
-        if (u.*.length == 0) {
-            u.*.flags.keepalive = true;
-        }
-    }
-
-    return NGX_OK;
-}
-
-fn oidc_upstream_finalize_request(r: [*c]ngx_http_request_t, rc: ngx_int_t) callconv(.c) void {
-    _ = rc;
-    // Nothing to do here - we've already set up the response in process_header
-    // The header filter added cookies, nginx sent the 302 response
-    _ = r;
-}
-
-// ============================================================================
-// JWT Parsing
-// ============================================================================
-
+// ID token validation
 const JWTClaims = struct {
     sub: ngx_str_t,
     email: ngx_str_t,
@@ -1848,7 +1475,7 @@ fn validateIdToken(pool: [*c]ngx_pool_t, lccf: *oidc_loc_conf, token: []const u8
     if (!std.mem.eql(u8, alg, "RS256")) return null;
 
     const kid = core.slicify(u8, header.kid.data, header.kid.len);
-    const jwk = findJwksKey(pool, lccf, kid, true) orelse return null;
+    const jwk = findJwksKey(lccf, kid) orelse return null;
 
     const signing_input = token[0 .. first_dot + 1 + second_dot];
     if (!verifyRs256Signature(pool, jwk, signing_input, signature_b64)) return null;
@@ -1931,64 +1558,6 @@ fn createSessionFromClaims(r: [*c]ngx_http_request_t, lccf: [*c]oidc_loc_conf, r
     return queueHttpCookie(r, rctx, cookie_name, encrypted_session, SESSION_DURATION_SEC, true);
 }
 
-fn init_upstream_conf(ups: [*c]http.ngx_http_upstream_conf_t) void {
-    ups.*.buffering = 0;
-    ups.*.buffer_size = 32 * ngx_pagesize;
-    ups.*.ssl_verify = 1;
-    ups.*.ssl_server_name = 1;
-    ups.*.ssl_session_reuse = 1;
-    ups.*.connect_timeout = 60000;
-    ups.*.send_timeout = 60000;
-    ups.*.read_timeout = 60000;
-    ups.*.module = ngx_string("ngx_http_oidc_module");
-    ups.*.hide_headers = conf.NGX_CONF_UNSET_PTR;
-    ups.*.pass_headers = conf.NGX_CONF_UNSET_PTR;
-}
-
-fn ensure_upstream_tls(cf: [*c]ngx_conf_t, ups: [*c]http.ngx_http_upstream_conf_t) bool {
-    if (ups.*.ssl == core.nullptr(ssl.ngx_ssl_t)) {
-        ups.*.ssl = core.ngz_pcalloc_c(ssl.ngx_ssl_t, cf.*.pool) orelse return false;
-    }
-    return ssl.configure_verified_client(cf, ups.*.ssl);
-}
-
-fn create_token_upstream(r: [*c]ngx_http_request_t, rctx: [*c]oidc_request_ctx) !ngx_int_t {
-    if (http.ngx_http_upstream_create(r) != NGX_OK) {
-        return error.UpstreamError;
-    }
-
-    const lccf = rctx.*.lccf;
-    r.*.upstream.*.conf = &lccf.*.ups;
-    r.*.upstream.*.flags.buffering = false;
-    r.*.upstream.*.create_request = oidc_upstream_create_request;
-    r.*.upstream.*.process_header = oidc_upstream_process_status;
-    r.*.upstream.*.input_filter_init = oidc_upstream_input_filter_init;
-    r.*.upstream.*.input_filter = oidc_upstream_input_filter;
-    r.*.upstream.*.finalize_request = oidc_upstream_finalize_request;
-
-    const host = get_host(lccf.*.token_endpoint);
-
-    const resolved = core.ngz_pcalloc_c(http.ngx_http_upstream_resolved_t, r.*.pool) orelse return error.OOM;
-    r.*.upstream.*.resolved = resolved;
-    r.*.upstream.*.resolved.*.host = host.host;
-    r.*.upstream.*.resolved.*.port = host.port;
-    r.*.upstream.*.flags.ssl = host.ssl;
-    r.*.upstream.*.resolved.*.naddrs = 1;
-
-    const response_chain = core.ngz_pcalloc_c(ngx_chain_t, r.*.pool) orelse return error.OOM;
-    rctx.*.token_response = response_chain;
-    rctx.*.token_response.*.next = core.nullptr(ngx_chain_t);
-    r.*.upstream.*.input_filter_ctx = r;
-
-    http.ngx_http_upstream_init(r);
-
-    return NGX_DONE;
-}
-
-// ============================================================================
-// Callback Handler
-// ============================================================================
-
 fn isCallbackUri(r: [*c]ngx_http_request_t, lccf: *oidc_loc_conf) bool {
     if (lccf.redirect_uri.len == 0) return false;
 
@@ -2010,10 +1579,6 @@ fn isCallbackUri(r: [*c]ngx_http_request_t, lccf: *oidc_loc_conf) bool {
 }
 
 fn handleCallback(r: [*c]ngx_http_request_t, lccf: *oidc_loc_conf, rctx: *oidc_request_ctx) ngx_int_t {
-    if (!ensureOidcMetadataReady(r.*.pool, lccf)) {
-        return sendError(r, 500, "OIDC discovery metadata unavailable");
-    }
-
     // Surface IdP callback errors before requiring an authorization code
     if (getQueryParam(r, "error")) |error_param| {
         const error_slice = core.slicify(u8, error_param.data, error_param.len);
@@ -2107,12 +1672,7 @@ fn handleCallback(r: [*c]ngx_http_request_t, lccf: *oidc_loc_conf, rctx: *oidc_r
         return sendError(r, 500, "Token endpoint not configured");
     }
 
-    // Initiate token exchange via upstream
-    const rc = create_token_upstream(r, rctx) catch {
-        return sendError(r, 500, "Failed to create upstream request");
-    };
-
-    return rc;
+    return Job.start(r, rctx, .token);
 }
 
 fn sendError(r: [*c]ngx_http_request_t, status: ngx_uint_t, message: []const u8) ngx_int_t {
@@ -2127,14 +1687,16 @@ fn sendError(r: [*c]ngx_http_request_t, status: ngx_uint_t, message: []const u8)
     }
 
     if (r.*.flags1.header_only) {
-        return http.ngx_http_send_special(r, http.NGX_HTTP_LAST);
+        http.ngx_http_finalize_request(r, http.ngx_http_send_special(r, http.NGX_HTTP_LAST));
+        return NGX_DONE;
     }
 
     // Create response body
     const b = core.castPtr(ngx_buf_t, core.ngx_pcalloc(r.*.pool, @sizeOf(ngx_buf_t))) orelse return NGX_ERROR;
 
-    b.*.pos = @constCast(message.ptr);
-    b.*.last = @constCast(message.ptr) + message.len;
+    const copy = poolString(r.*.pool, message) orelse return NGX_ERROR;
+    b.*.pos = copy.data;
+    b.*.last = copy.data + copy.len;
     b.*.flags.memory = true;
     b.*.flags.last_buf = (r == r.*.main);
     b.*.flags.last_in_chain = true;
@@ -2143,7 +1705,8 @@ fn sendError(r: [*c]ngx_http_request_t, status: ngx_uint_t, message: []const u8)
     out.buf = b;
     out.next = null;
 
-    return http.ngx_http_output_filter(r, &out);
+    http.ngx_http_finalize_request(r, http.ngx_http_output_filter(r, &out));
+    return NGX_DONE;
 }
 
 // ============================================================================
@@ -2174,10 +1737,22 @@ export fn ngx_http_oidc_handler(r: [*c]ngx_http_request_t) callconv(.c) ngx_int_
     rctx.*.lccf = lccf;
     rctx.*.pending_cookie_count = 0;
 
-    // Validate required config and discovery-backed metadata fail-closed.
-    if (!ensureOidcMetadataReady(r.*.pool, lccf)) {
-        rctx.*.done = 1;
-        return sendError(r, 500, oidcLastError());
+    if (rctx.*.job != null) return NGX_AGAIN;
+    if (rctx.*.stage != .initial and (rctx.*.failed or rctx.*.generation != lccf.*.generation)) {
+        return switch (rctx.*.stage) {
+            .token => sendError(r, if (rctx.*.timed_out) 504 else 502, "Token exchange failed"),
+            .keys => sendError(r, 400, "Failed to validate id_token"),
+            else => sendError(r, 500, "OIDC discovery metadata unavailable"),
+        };
+    }
+    if (rctx.*.stage == .token or rctx.*.stage == .keys) return process_token_response_and_setup_redirect(r, rctx);
+    if (lccf.*.discovery_url.len == 0 or lccf.*.client_id.len == 0 or lccf.*.redirect_uri.len == 0 or lccf.*.cookie_secret.len == 0) {
+        return sendError(r, 500, "OIDC discovery metadata unavailable");
+    }
+    if (lccf.*.discovery_loaded_at == 0 or time(null) - lccf.*.discovery_loaded_at >= DISCOVERY_CACHE_TTL_SEC) {
+        if (!endpointTransportAllowed(lccf.*.discovery_url.data[0..lccf.*.discovery_url.len], lccf.*.allow_insecure_http == 1))
+            return sendError(r, 500, "insecure discovery transport is disabled");
+        return Job.start(r, rctx, .discovery);
     }
 
     // Check for valid session
@@ -2189,7 +1764,6 @@ export fn ngx_http_oidc_handler(r: [*c]ngx_http_request_t) callconv(.c) ngx_int_
 
     // Check if this is the callback URI
     if (isCallbackUri(r, lccf)) {
-        rctx.*.done = 1;
         return handleCallback(r, lccf, rctx);
     }
 
@@ -2340,7 +1914,7 @@ fn create_loc_conf(cf: [*c]ngx_conf_t) callconv(.c) ?*anyopaque {
         p.*.jwks_loaded_at = 0;
         p.*.jwks_key_count = 0;
         p.*.aes = null;
-        init_upstream_conf(&p.*.ups);
+        p.*.metadata_timeout = conf.NGX_CONF_UNSET_MSEC;
         return p;
     }
     return null;
@@ -2403,26 +1977,17 @@ fn merge_loc_conf(
     c.*.jwks_loaded_at = 0;
     c.*.jwks_key_count = 0;
 
-    // Initialize upstream hide headers hash
-    var hash = ngx.hash.ngx_hash_init_t{
-        .max_size = 100,
-        .bucket_size = 1024,
-        .name = @constCast("oidc_headers_hash"),
-    };
-    if (http.ngx_http_upstream_hide_headers_hash(
-        cf,
-        &c.*.ups,
-        &prev.*.ups,
-        @constCast(&oidc_hide_headers),
-        &hash,
-    ) != NGX_OK) {
-        return conf.NGX_CONF_ERROR;
+    if (c.*.trusted_certificate.len == 0) c.*.trusted_certificate = prev.*.trusted_certificate;
+    if (c.*.metadata_timeout == conf.NGX_CONF_UNSET_MSEC) c.*.metadata_timeout = if (prev.*.metadata_timeout == conf.NGX_CONF_UNSET_MSEC) 10000 else prev.*.metadata_timeout;
+    if (c.*.metadata_timeout == 0) return conf.NGX_CONF_ERROR;
+    if (c.*.enabled == 1) {
+        const clcf = core.castPtr(http.ngx_http_core_loc_conf_t, conf.ngx_http_conf_get_module_loc_conf(cf, &ngx_http_core_module)) orelse return conf.NGX_CONF_ERROR;
+        c.*.dns = fetch.resolver(cf, clcf.*.resolver);
+        c.*.threads = core.ngx_thread_pool_add(cf, null) orelse return conf.NGX_CONF_ERROR;
+        c.*.tls = core.ngz_pcalloc(ssl.ngx_ssl_t, cf.*.pool) orelse return conf.NGX_CONF_ERROR;
+        if (!ssl.configure_verified_client(cf, c.*.tls)) return conf.NGX_CONF_ERROR;
+        if (c.*.trusted_certificate.len != 0 and !ssl.add_trusted_certificate(cf, c.*.tls, &c.*.trusted_certificate)) return conf.NGX_CONF_ERROR;
     }
-
-    if (c.*.ups.ssl == core.nullptr(ssl.ngx_ssl_t) and prev.*.ups.ssl != core.nullptr(ssl.ngx_ssl_t)) {
-        c.*.ups.ssl = prev.*.ups.ssl;
-    }
-    if (!ensure_upstream_tls(cf, &c.*.ups)) return conf.NGX_CONF_ERROR;
 
     return conf.NGX_CONF_OK;
 }
@@ -2481,6 +2046,22 @@ export const ngx_http_oidc_module_ctx = ngx_http_module_t{
 };
 
 export const ngx_http_oidc_commands = [_]ngx_command_t{
+    ngx_command_t{
+        .name = ngx_string("oidc_trusted_certificate"),
+        .type = conf.NGX_HTTP_MAIN_CONF | conf.NGX_HTTP_SRV_CONF | conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
+        .set = conf.ngx_conf_set_str_slot,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = @offsetOf(oidc_loc_conf, "trusted_certificate"),
+        .post = null,
+    },
+    ngx_command_t{
+        .name = ngx_string("oidc_metadata_timeout"),
+        .type = conf.NGX_HTTP_MAIN_CONF | conf.NGX_HTTP_SRV_CONF | conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
+        .set = conf.ngx_conf_set_msec_slot,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = @offsetOf(oidc_loc_conf, "metadata_timeout"),
+        .post = null,
+    },
     ngx_command_t{
         .name = ngx_string("oidc"),
         .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_FLAG,

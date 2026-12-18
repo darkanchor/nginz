@@ -19,6 +19,8 @@ OpenID Connect relying-party authentication for nginx locations.
 | Directive | Syntax | Default | Description |
 |---|---|---|---|
 | `oidc` | `on\|off` | `off` | Enable OIDC authentication |
+| `oidc_metadata_timeout` | `<time>` | `10s` | Network deadline per discovery or JWKS request |
+| `oidc_trusted_certificate` | `<file>` | system trust | Additional PEM CA bundle for the provider |
 | `oidc_discovery` | `<url>` | - | Required discovery document URL |
 | `oidc_client_id` | `<id>` | - | Required OAuth client ID |
 | `oidc_client_secret` | `<secret>` | - | OAuth client secret |
@@ -49,10 +51,14 @@ The module rejects `alg=none`, HS* fallback, missing `kid`, unknown `kid`, signa
 
 ### Metadata / JWKS Caching
 
-- Discovery metadata is cached per worker / per location in memory
-- JWKS is cached per worker / per location in memory
-- Cache TTL is intentionally simple: 5 minutes
-- Unknown `kid` triggers one JWKS refresh attempt, then the request fails closed if still unresolved
+Discovery and key sets are cached for five minutes per worker and location.
+Concurrent requests share a refresh. An unknown `kid` gets one refresh
+attempt and fails closed if the key is still absent. Each token POST is
+independent. Disconnecting the last waiter cancels the network read.
+The worker handles HTTP and verified HTTPS asynchronously. Local metadata
+files use nginx's default thread pool. Each metadata document is limited
+to 1 MiB. Configure `resolver` for DNS endpoints or use the nameservers
+nginx reads from `/etc/resolv.conf` when loading the configuration.
 
 ### Time Handling
 
@@ -85,6 +91,8 @@ Sessions are stored in an AES-256-GCM encrypted cookie. Only validated claims ar
 ```nginx
 location /app {
     oidc on;
+    oidc_metadata_timeout 5s;
+    # oidc_trusted_certificate /etc/nginx/idp-ca.pem;
     oidc_discovery https://idp.example.com/.well-known/openid-configuration;
     oidc_client_id my-client;
     oidc_client_secret my-secret;
@@ -137,4 +145,7 @@ Still out of scope:
 
 ### Engineering Audit Verdict (2026-07-12)
 
-**Verdict: S0 TRANSPORT FIXED; S1 EVENTED FETCH/TLS NEGATIVES OPEN.** Token exchange and HTTPS discovery/JWKS fetching now use system CA roots, SNI, certificate verification, and hostname validation. Metadata responses are capped at 1 MiB, and plain HTTP is rejected unless `oidc_allow_insecure_http on` is explicitly configured for local testing. OIDC state is mandatory and state/nonce secrets use constant-time comparison. A live oversized-JWKS flow fails closed at the 1 MiB bound, and the 24-case focused flow remains green. The metadata fetcher still uses blocking sockets, and negative untrusted-CA/hostname integration cases remain high-priority hardening work.
+The TLS, cancellation and rollover cases in `tests/oidc/refresh.test.js`
+extend the signed login and subrequest suite. A single worker must respond
+to a public request during a stalled refresh. Several unknown keys share
+one JWKS fetch and cannot reuse another request's token response.
