@@ -247,16 +247,35 @@ describe("worker-events Phase 2 - overflow semantics", () => {
     }
   });
 
-  test("since= query for dropped range returns empty", async () => {
-    // Generations 1-13 were dropped. Querying since=5 should
-    // skip all events (since oldest retained is 14).
-    const res = await fetchClose(`${TEST_URL}/worker-events?since=5`);
-    const body = await res.json();
-    // All retained events have gen > 13, so since=5 should match them all
-    if (body.events.length > 0) {
-      for (const ev of body.events) {
-        expect(ev.generation).toBeGreaterThan(5);
-      }
+  test("reports missing generations before filtering, with an exclusive cursor", async () => {
+    const inspect = async query => (await fetchClose(TEST_URL + "/worker-events?" + query)).json();
+    const stale = await inspect("channel=events&type=wrap&since=5&limit=2");
+    expect(stale.history_gap).toBe(true);
+    expect(stale.type).toBe("wrap");
+    expect(stale.events.map(event => event.generation)).toEqual([14, 15]);
+    for (const query of ["since=0&type=Wrap", "since=5&channel=other&type=wrap"]) {
+      const empty = await inspect(query);
+      expect(empty.history_gap).toBe(true);
+      expect(empty.events).toEqual([]);
     }
+    for (const query of ["", "since=13", "since=14", "since=18446744073709551615"]) {
+      expect((await inspect(query)).history_gap).toBe(false);
+    }
+    expect((await fetchClose(TEST_URL + "/worker-events?since=-1")).status).toBe(400);
+  });
+
+  test("filters before limiting and preserves a full escaped payload", async () => {
+    const payload = '"'.repeat(512);
+    for (const type of ["skip", "match", "skip", "match"]) {
+      const res = await fetchClose(TEST_URL + "/worker-events", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ type, payload }),
+      });
+      expect(res.status).toBe(200);
+    }
+    const res = await fetchClose(TEST_URL + "/worker-events?channel=events&type=match&since=17&limit=1");
+    const body = await res.json();
+    expect(body.history_gap).toBe(false);
+    expect(body.events).toEqual([{ generation: 19, type: "match", payload }]);
   });
 });

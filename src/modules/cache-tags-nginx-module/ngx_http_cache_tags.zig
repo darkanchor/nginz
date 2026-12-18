@@ -35,6 +35,7 @@ const cache_tags_main_conf = extern struct {
 const cache_tags_loc_conf = extern struct {
     enabled: ngx_flag_t,
     purge_enabled: ngx_flag_t,
+    ttl: core.ngx_msec_t,
 };
 
 const cache_tags_ctx = extern struct {
@@ -46,32 +47,13 @@ const cache_tags_ctx = extern struct {
     error_recorded: ngx_flag_t,
 };
 
-const CACHE_TAGS_ZONE_SIZE: usize = 8 * 1024 * 1024;
-
-// Per-worker storage for tag → URI mappings
-// Simple implementation: fixed arrays for demo purposes
-const MAX_TAGS = 256;
-const MAX_URIS_PER_TAG = 64;
-const MAX_TAG_LEN = 64;
-const MAX_URI_LEN = 256;
-
-const TagEntry = extern struct {
-    tag: [MAX_TAG_LEN]u8,
-    tag_len: usize,
-    uris: [MAX_URIS_PER_TAG][MAX_URI_LEN]u8,
-    uri_lens: [MAX_URIS_PER_TAG]usize,
-    uri_count: usize,
-};
-
-const cache_tags_store = extern struct {
-    initialized: ngx_flag_t,
-    tag_count: usize,
-    tags: [MAX_TAGS]TagEntry,
-    tag_used: [MAX_TAGS]u8,
-    capture_invalid_rejected: u64,
-    capture_tag_capacity_rejected: u64,
-    capture_uri_capacity_rejected: u64,
-};
+const CACHE_TAGS_ZONE_SIZE = shm.cache_tags.CACHE_TAGS_ZONE_SIZE;
+const MAX_TAGS = shm.cache_tags.MAX_TAGS;
+const MAX_TAG_LEN = shm.cache_tags.MAX_TAG_LEN;
+const MAX_URIS_PER_TAG = shm.cache_tags.MAX_URIS_PER_TAG;
+const MAX_URI_LEN = shm.cache_tags.MAX_URI_LEN;
+const TagEntry = shm.cache_tags.TagEntry;
+const cache_tags_store = shm.cache_tags.cache_tags_store;
 
 var ngx_http_cache_tags_zone: [*c]core.ngx_shm_zone_t = core.nullptr(core.ngx_shm_zone_t);
 
@@ -287,7 +269,7 @@ fn addUriToTag(tag_entry: *TagEntry, uri: []const u8) bool {
     return true;
 }
 
-fn associateTagWithUri(store: [*c]cache_tags_store, tag: []const u8, uri: []const u8) bool {
+fn associateTagWithUri(store: [*c]cache_tags_store, tag: []const u8, uri: []const u8, expires: u64) bool {
     if (tag.len == 0 or tag.len > MAX_TAG_LEN) {
         store.*.capture_invalid_rejected += 1;
         return false;
@@ -310,11 +292,16 @@ fn associateTagWithUri(store: [*c]cache_tags_store, tag: []const u8, uri: []cons
         store.*.capture_uri_capacity_rejected += 1;
         return false;
     }
+    entry.expires = expires;
     return true;
 }
 
 // Parse comma-separated tags and associate with URI
 fn associateTagsWithUri(store: [*c]cache_tags_store, tags_str: []const u8, uri: []const u8) bool {
+    return capture(store, tags_str, uri, 0);
+}
+
+fn capture(store: [*c]cache_tags_store, tags_str: []const u8, uri: []const u8, expires: u64) bool {
     if (uri.len == 0 or uri.len > MAX_URI_LEN) {
         store.*.capture_invalid_rejected += 1;
         return false;
@@ -325,7 +312,7 @@ fn associateTagsWithUri(store: [*c]cache_tags_store, tags_str: []const u8, uri: 
         if (c == ',') {
             const tag = std.mem.trim(u8, tags_str[start..i], " \t");
             if (tag.len > 0) {
-                if (!associateTagWithUri(store, tag, uri)) complete = false;
+                if (!associateTagWithUri(store, tag, uri, expires)) complete = false;
             }
             start = i + 1;
         }
@@ -333,7 +320,7 @@ fn associateTagsWithUri(store: [*c]cache_tags_store, tags_str: []const u8, uri: 
     // Handle last tag
     const tag = std.mem.trim(u8, tags_str[start..], " \t");
     if (tag.len > 0) {
-        if (!associateTagWithUri(store, tag, uri)) complete = false;
+        if (!associateTagWithUri(store, tag, uri, expires)) complete = false;
     }
     return complete;
 }
@@ -476,7 +463,10 @@ export fn ngx_http_cache_tags_header_filter(r: [*c]ngx_http_request_t) callconv(
         if (getTagStore()) |store| {
             if (getTagShpool()) |shpool| {
                 shm.ngx_shmtx_lock(&shpool.*.mutex);
-                const complete = associateTagsWithUri(store, tags_value, uri);
+                const now = shm.cache_tags.nowMs();
+                store.*.reap(now);
+                const ttl = lccf.?.*.ttl;
+                const complete = capture(store, tags_value, uri, if (ttl == 0) 0 else now +| ttl);
                 shm.ngx_shmtx_unlock(&shpool.*.mutex);
                 if (!complete) {
                     ngx.log.ngz_log_error(ngx.log.NGX_LOG_WARN, r.*.connection.*.log, 0, "cache_tags: tag/URI rejected due to bounds or shared-store capacity", .{});
@@ -529,6 +519,7 @@ export fn ngx_http_cache_tags_purge_handler(r: [*c]ngx_http_request_t) callconv(
     shm.ngx_shmtx_lock(&shpool.*.mutex);
     {
         defer shm.ngx_shmtx_unlock(&shpool.*.mutex);
+        store.*.reap(shm.cache_tags.nowMs());
 
         if (tag_to_purge) |tag| {
             const purged = purgeByTag(store, tag);
@@ -613,6 +604,7 @@ fn create_loc_conf(cf: [*c]ngx_conf_t) callconv(.c) ?*anyopaque {
     if (core.ngz_pcalloc_c(cache_tags_loc_conf, cf.*.pool)) |p| {
         p.*.enabled = 0;
         p.*.purge_enabled = 0;
+        p.*.ttl = conf.NGX_CONF_UNSET_MSEC;
         return p;
     }
     return null;
@@ -627,6 +619,7 @@ fn merge_loc_conf(
     const prev = core.castPtr(cache_tags_loc_conf, parent) orelse return conf.NGX_CONF_OK;
     const c = core.castPtr(cache_tags_loc_conf, child) orelse return conf.NGX_CONF_OK;
 
+    if (c.*.ttl == conf.NGX_CONF_UNSET_MSEC) c.*.ttl = if (prev.*.ttl == conf.NGX_CONF_UNSET_MSEC) 0 else prev.*.ttl;
     if (c.*.enabled == 0) {
         c.*.enabled = prev.*.enabled;
     }
@@ -722,6 +715,14 @@ export const ngx_http_cache_tags_filter_module_ctx = ngx_http_module_t{
 };
 
 export const ngx_http_cache_tags_commands = [_]ngx_command_t{
+    ngx_command_t{
+        .name = ngx_string("cache_tags_ttl"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
+        .set = conf.ngx_conf_set_msec_slot,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = @offsetOf(cache_tags_loc_conf, "ttl"),
+        .post = null,
+    },
     ngx_command_t{
         .name = ngx_string("cache_tags"),
         .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_NOARGS,

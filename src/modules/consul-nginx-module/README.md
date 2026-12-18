@@ -18,6 +18,28 @@ Service discovery and KV store integration with HashiCorp Consul.
 
 ### Directives
 
+Use HTTPS for service, KV and catalog reads with `consul_tls on;`.
+Select the HTTPS listener explicitly, usually port 8501. The client
+checks the certificate chain and server name using system roots.
+An optional `consul_trusted_certificate` PEM bundle adds private roots.
+When connecting to an IP, set `consul_tls_name` to the certificate's DNS
+name for verification, SNI and the Host header. TLS errors never trigger
+an HTTP retry. Dynamic Upstreams has its own Consul polling client and
+does not inherit these settings.
+
+```nginx
+location /catalog {
+    consul_catalog 127.0.0.1:8501;
+    consul_tls on;
+    consul_tls_name consul.internal;
+    consul_trusted_certificate /etc/nginx/consul-ca.pem;
+    consul_read_timeout 2s;
+}
+```
+
+All four directives inherit in nested locations. HTTP is the default and the
+read timeout defaults to 10s. A zero timeout is invalid.
+
 #### consul_services
 
 *syntax:* `consul_services <address>;`
@@ -264,13 +286,11 @@ These variables expose per-request Consul state to `nginz-njs` scripted modules 
 - Read-only access to Consul (no service registration or KV writes)
 - No caching of Consul responses (each request queries Consul)
 - No watch/blocking query support (polling model only)
-- HTTP only (no HTTPS support for Consul connection)
 
 ### Future Enhancements
 
 - [ ] Response caching with TTL
 - [ ] Blocking queries for real-time updates
-- [ ] HTTPS support for Consul connection
 - [ ] Service registration endpoint
 - [ ] Health check integration
 - [ ] Multiple datacenter fallback

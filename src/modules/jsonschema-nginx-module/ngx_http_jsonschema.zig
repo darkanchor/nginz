@@ -68,9 +68,58 @@ const ValidationResult = struct {
 // Maximum recursion depth to prevent stack overflow
 const MAX_VALIDATION_DEPTH = 100;
 
+const MAX_VALIDATION_VISITS = 10_000;
+
+const ValidationState = struct {
+    remaining: usize = MAX_VALIDATION_VISITS,
+    path_buf: [1024]u8 = undefined,
+
+    fn visit(self: *ValidationState) bool {
+        if (self.remaining == 0) return false;
+        self.remaining -= 1;
+        return true;
+    }
+
+    // Count comparisons too. Repeated linear lookups on wide objects can
+    // otherwise cost far more than the number of values in the document.
+    fn lookup(self: *ValidationState, obj: [*c]cjson.cJSON, key: []const u8) ![*c]cjson.cJSON {
+        if (!self.visit()) return error.VisitLimit;
+        var entry = obj.*.child;
+        while (entry != null) : (entry = entry.*.next) {
+            if (!self.visit()) return error.VisitLimit;
+            if (std.mem.eql(u8, std.mem.span(entry.*.string), key)) return entry;
+        }
+        return null;
+    }
+
+    // Siblings reuse the suffix. The first failure stops traversal, so the
+    // reported path remains valid until the caller writes the error response.
+    fn childPath(self: *ValidationState, path: []const u8, comptime fmt: []const u8, args: anytype) []const u8 {
+        if (path.len == 1) self.path_buf[0] = '$';
+        const suffix = std.fmt.bufPrint(self.path_buf[path.len..], fmt, args) catch return path;
+        return self.path_buf[0 .. path.len + suffix.len];
+    }
+};
+
+fn invalid(path: []const u8, message: []const u8) ValidationResult {
+    return .{ .valid = false, .error_path = path, .error_message = message };
+}
+
+fn visitLimit(path: []const u8) ValidationResult {
+    return invalid(path, "validation visit limit exceeded");
+}
+
+fn schemaCount(node: [*c]cjson.cJSON) ?usize {
+    const n = CJSON.floatValue(node) orelse return null;
+    if (!std.math.isFinite(n) or n < 0 or n > std.math.maxInt(u32) or @trunc(n) != n) return null;
+    return @intFromFloat(n);
+}
+
 fn validateSchemaDefinition(schema: [*c]cjson.cJSON, depth: usize) bool {
     if (schema == core.nullptr(cjson.cJSON) or cjson.cJSON_IsObject(schema) != 1 or depth > MAX_VALIDATION_DEPTH) return false;
 
+    var min_items: usize = 0;
+    var max_items: usize = std.math.maxInt(usize);
     var it = CJSON.Iterator.init(schema);
     while (it.next()) |keyword| {
         if (keyword.*.string == core.nullptr(u8)) return false;
@@ -105,9 +154,24 @@ fn validateSchemaDefinition(schema: [*c]cjson.cJSON, depth: usize) bool {
             continue;
         }
 
+        if (std.mem.eql(u8, name, "items")) {
+            if (!validateSchemaDefinition(keyword, depth + 1)) return false;
+            continue;
+        }
+        if (std.mem.eql(u8, name, "additionalProperties")) {
+            _ = CJSON.boolValue(keyword) orelse return false;
+            continue;
+        }
+        if (std.mem.eql(u8, name, "minItems")) {
+            min_items = schemaCount(keyword) orelse return false;
+            continue;
+        }
+        if (std.mem.eql(u8, name, "maxItems")) {
+            max_items = schemaCount(keyword) orelse return false;
+            continue;
+        }
         if (std.mem.eql(u8, name, "minLength") or std.mem.eql(u8, name, "maxLength")) {
-            const limit = CJSON.intValue(keyword) orelse return false;
-            if (limit < 0) return false;
+            _ = schemaCount(keyword) orelse return false;
             continue;
         }
 
@@ -119,7 +183,7 @@ fn validateSchemaDefinition(schema: [*c]cjson.cJSON, depth: usize) bool {
         return false;
     }
 
-    return true;
+    return min_items <= max_items;
 }
 
 // Validate JSON value against schema
@@ -128,7 +192,9 @@ fn validateValue(
     schema: [*c]cjson.cJSON,
     path: []const u8,
     depth: usize,
+    state: *ValidationState,
 ) ValidationResult {
+    if (!state.visit()) return visitLimit(path);
     // Prevent infinite recursion
     if (depth > MAX_VALIDATION_DEPTH) {
         return ValidationResult{ .valid = false, .error_path = path, .error_message = "schema too deep" };
@@ -181,39 +247,50 @@ fn validateValue(
         }
     }
 
-    // Check required fields for objects
-    if (cjson.cJSON_IsObject(value) == 1) {
-        const required_node = cjson.cJSON_GetObjectItem(schema, "required");
-        if (required_node != core.nullptr(cjson.cJSON) and cjson.cJSON_IsArray(required_node) == 1) {
-            var it = CJSON.Iterator.init(required_node);
-            while (it.next()) |req| {
-                if (CJSON.stringValue(req)) |field_name| {
-                    var key_buf: [256]u8 = std.mem.zeroes([256]u8);
-                    const key_len = @min(field_name.len, 255);
-                    @memcpy(key_buf[0..key_len], core.slicify(u8, field_name.data, key_len));
+    if (cjson.cJSON_IsArray(value) == 1) {
+        const items = cjson.cJSON_GetObjectItemCaseSensitive(schema, "items");
+        const min = schemaCount(cjson.cJSON_GetObjectItemCaseSensitive(schema, "minItems")) orelse 0;
+        const max = schemaCount(cjson.cJSON_GetObjectItemCaseSensitive(schema, "maxItems")) orelse std.math.maxInt(usize);
+        if (items != null or min != 0 or max != std.math.maxInt(usize)) {
+            var count: usize = 0;
+            var it = CJSON.Iterator.init(value);
+            while (it.next()) |item| : (count += 1) {
+                if (count >= max) return invalid(path, "too many items");
+                if (items != null) {
+                    const child = state.childPath(path, "[{d}]", .{count});
+                    const result = validateValue(item, items, child, depth + 1, state);
+                    if (!result.valid) return result;
+                } else if (!state.visit()) return visitLimit(path);
+            }
+            if (count < min) return invalid(path, "too few items");
+        }
+    }
 
-                    const field_value = cjson.cJSON_GetObjectItem(value, &key_buf);
-                    if (field_value == core.nullptr(cjson.cJSON)) {
-                        return ValidationResult{ .valid = false, .error_path = path, .error_message = "missing required field" };
-                    }
-                }
+    if (cjson.cJSON_IsObject(value) == 1) {
+        const required = cjson.cJSON_GetObjectItemCaseSensitive(schema, "required");
+        if (required != null) {
+            var it = CJSON.Iterator.init(required);
+            while (it.next()) |req| {
+                const key = std.mem.span(req.*.valuestring);
+                const field = state.lookup(value, key) catch return visitLimit(path);
+                if (field == null) return invalid(path, "missing required field");
             }
         }
 
-        // Validate properties
-        const props_node = cjson.cJSON_GetObjectItem(schema, "properties");
-        if (props_node != core.nullptr(cjson.cJSON) and cjson.cJSON_IsObject(props_node) == 1) {
-            var prop_it = CJSON.Iterator.init(props_node);
-            while (prop_it.next()) |prop_schema| {
-                if (prop_schema.*.string != core.nullptr(u8)) {
-                    const prop_value = cjson.cJSON_GetObjectItem(value, prop_schema.*.string);
-                    if (prop_value != core.nullptr(cjson.cJSON)) {
-                        const result = validateValue(prop_value, prop_schema, path, depth + 1);
-                        if (!result.valid) {
-                            return result;
-                        }
-                    }
+        const props = cjson.cJSON_GetObjectItemCaseSensitive(schema, "properties");
+        const allow_extra = CJSON.boolValue(cjson.cJSON_GetObjectItemCaseSensitive(schema, "additionalProperties")) orelse true;
+        if (props != null or !allow_extra) {
+            var it = CJSON.Iterator.init(value);
+            while (it.next()) |field| {
+                const key = std.mem.span(field.*.string);
+                const rule = if (props != null) state.lookup(props, key) catch return visitLimit(path) else null;
+                if (rule == null) {
+                    if (!allow_extra) return invalid(path, "additional property not allowed");
+                    continue;
                 }
+                const child = state.childPath(path, ".{s}", .{key});
+                const result = validateValue(field, rule, child, depth + 1, state);
+                if (!result.valid) return result;
             }
         }
     }
@@ -272,7 +349,7 @@ fn validateValue(
 }
 
 // Send error response
-fn sendErrorResponseStatus(r: [*c]ngx_http_request_t, message: []const u8, status: ngx_uint_t) ngx_int_t {
+fn sendErrorResponseStatus(r: [*c]ngx_http_request_t, message: []const u8, status: ngx_uint_t, path: []const u8) ngx_int_t {
     // Set content type
     const content_type = ngx_string("application/json");
     r.*.headers_out.content_type = content_type;
@@ -282,7 +359,9 @@ fn sendErrorResponseStatus(r: [*c]ngx_http_request_t, message: []const u8, statu
     // Build error response
     const error_template = "{\"error\":\"validation_failed\",\"message\":\"";
     const error_suffix = "\"}";
-    const response_len = error_template.len + message.len + error_suffix.len;
+    const path_prefix = "\",\"path\":\"";
+    const path_len = if (path.len == 0) 0 else path_prefix.len + path.len + ngx.string.ngx_escape_json(null, path.ptr, path.len);
+    const response_len = error_template.len + message.len + path_len + error_suffix.len;
 
     const buf_mem = core.ngx_pnalloc(r.*.pool, response_len) orelse return NGX_ERROR;
     const buf_ptr = core.castPtr(u8, buf_mem) orelse return NGX_ERROR;
@@ -290,7 +369,12 @@ fn sendErrorResponseStatus(r: [*c]ngx_http_request_t, message: []const u8, statu
 
     @memcpy(response_buf[0..error_template.len], error_template);
     @memcpy(response_buf[error_template.len..][0..message.len], message);
-    @memcpy(response_buf[error_template.len + message.len ..][0..error_suffix.len], error_suffix);
+    const pos = error_template.len + message.len;
+    if (path.len != 0) {
+        @memcpy(response_buf[pos..][0..path_prefix.len], path_prefix);
+        _ = ngx.string.ngx_escape_json(buf_ptr + pos + path_prefix.len, path.ptr, path.len);
+    }
+    @memcpy(response_buf[pos + path_len ..], error_suffix);
 
     r.*.headers_out.content_length_n = @intCast(response_len);
 
@@ -319,7 +403,7 @@ fn sendErrorResponseStatus(r: [*c]ngx_http_request_t, message: []const u8, statu
 }
 
 fn sendErrorResponse(r: [*c]ngx_http_request_t, message: []const u8) ngx_int_t {
-    return sendErrorResponseStatus(r, message, 400);
+    return sendErrorResponseStatus(r, message, 400, "");
 }
 
 // Read request body and validate
@@ -331,7 +415,7 @@ export fn ngx_http_jsonschema_body_handler(r: [*c]ngx_http_request_t) callconv(.
     rctx.*.waiting_body = 0;
 
     if (r.*.request_body != null and r.*.request_body.*.temp_file != null) {
-        _ = sendErrorResponseStatus(r, "request body requires file buffering", NGX_HTTP_REQUEST_ENTITY_TOO_LARGE);
+        _ = sendErrorResponseStatus(r, "request body requires file buffering", NGX_HTTP_REQUEST_ENTITY_TOO_LARGE, "");
         http.ngx_http_finalize_request(r, NGX_DONE);
         return;
     }
@@ -359,7 +443,7 @@ export fn ngx_http_jsonschema_body_handler(r: [*c]ngx_http_request_t) callconv(.
                 return;
             };
             if (body_len > rctx.*.lccf.*.body_max_size) {
-                _ = sendErrorResponseStatus(r, "request body exceeds jsonschema_body_max_size", NGX_HTTP_REQUEST_ENTITY_TOO_LARGE);
+                _ = sendErrorResponseStatus(r, "request body exceeds jsonschema_body_max_size", NGX_HTTP_REQUEST_ENTITY_TOO_LARGE, "");
                 http.ngx_http_finalize_request(r, NGX_DONE);
                 return;
             }
@@ -401,16 +485,17 @@ export fn ngx_http_jsonschema_body_handler(r: [*c]ngx_http_request_t) callconv(.
 
     // Parse request body as JSON
     var cj = CJSON.init(r.*.pool);
-    const json_value = cj.decode(body) catch {
+    const json_value = cj.decodeStrict(body) catch {
         _ = sendErrorResponse(r, "invalid JSON");
         http.ngx_http_finalize_request(r, NGX_DONE);
         return;
     };
 
     // Validate
-    const result = validateValue(json_value, rctx.*.lccf.*.schema_json, "$", 0);
+    var state = ValidationState{};
+    const result = validateValue(json_value, rctx.*.lccf.*.schema_json, "$", 0, &state);
     if (!result.valid) {
-        _ = sendErrorResponse(r, result.error_message);
+        _ = sendErrorResponseStatus(r, result.error_message, 400, result.error_path);
         http.ngx_http_finalize_request(r, NGX_DONE);
         return;
     }
@@ -495,6 +580,7 @@ fn merge_loc_conf(
 
     if (c.*.schema.len == 0 and prev.*.schema.len > 0) {
         c.*.schema = prev.*.schema;
+        c.*.schema_json = prev.*.schema_json;
     }
     if (c.*.body_max_size == conf.NGX_CONF_UNSET_SIZE) {
         c.*.body_max_size = if (prev.*.body_max_size == conf.NGX_CONF_UNSET_SIZE) DEFAULT_BODY_MAX_SIZE else prev.*.body_max_size;
@@ -515,7 +601,7 @@ fn ngx_conf_set_schema(
         if (ngx.array.ngx_array_next(ngx_str_t, cf.*.args, &i)) |arg| {
             lccf.*.schema = arg.*;
             var cj = CJSON.init(cf.*.pool);
-            lccf.*.schema_json = cj.decode(lccf.*.schema) catch {
+            lccf.*.schema_json = cj.decodeStrict(lccf.*.schema) catch {
                 return conf.NGX_CONF_ERROR;
             };
             if (!validateSchemaDefinition(lccf.*.schema_json, 0)) {
@@ -598,6 +684,7 @@ fn createTestPool() [*c]core.ngx_pool_t {
 
 // Test basic JSON schema validation with CJSON
 test "validateValue - string type validation" {
+    var state = ValidationState{};
     const pool = createTestPool();
     defer ngx_destroy_pool(pool);
 
@@ -611,7 +698,7 @@ test "validateValue - string type validation" {
     const valid_json_str = "\"Hello World\"";
     const valid_value = try cj.decode(ngx_string(valid_json_str));
 
-    const result = validateValue(valid_value, schema, "$", 0);
+    const result = validateValue(valid_value, schema, "$", 0, &state);
     try expect(result.valid == true);
 }
 
@@ -735,6 +822,7 @@ test "cjson usage - encode and decode" {
 
 // Test nested object validation
 test "validateValue - nested object validation" {
+    var state = ValidationState{};
     const pool = createTestPool();
     defer ngx_destroy_pool(pool);
 
@@ -746,19 +834,20 @@ test "validateValue - nested object validation" {
     // Valid nested object
     const valid_json_str = "{\"user\": {\"name\": \"John\", \"age\": 30}}";
     const valid_value = try cj.decode(ngx_string(valid_json_str));
-    const valid_result = validateValue(valid_value, schema, "$", 0);
+    const valid_result = validateValue(valid_value, schema, "$", 0, &state);
     try expect(valid_result.valid == true);
 
     // Invalid: wrong type in nested field
     const invalid_json_str = "{\"user\": {\"name\": \"John\", \"age\": \"thirty\"}}";
     const invalid_value = try cj.decode(ngx_string(invalid_json_str));
-    const invalid_result = validateValue(invalid_value, schema, "$", 0);
+    const invalid_result = validateValue(invalid_value, schema, "$", 0, &state);
     try expect(invalid_result.valid == false);
     try expect(std.mem.eql(u8, invalid_result.error_message, "must be a number"));
 }
 
 // Test required fields validation
 test "validateValue - required fields validation" {
+    var state = ValidationState{};
     const pool = createTestPool();
     defer ngx_destroy_pool(pool);
 
@@ -770,19 +859,20 @@ test "validateValue - required fields validation" {
     // Valid: all required fields present
     const valid_json_str = "{\"name\": \"John\", \"email\": \"john@example.com\"}";
     const valid_value = try cj.decode(ngx_string(valid_json_str));
-    const valid_result = validateValue(valid_value, schema, "$", 0);
+    const valid_result = validateValue(valid_value, schema, "$", 0, &state);
     try expect(valid_result.valid == true);
 
     // Invalid: missing required field
     const invalid_json_str = "{\"name\": \"John\"}";
     const invalid_value = try cj.decode(ngx_string(invalid_json_str));
-    const invalid_result = validateValue(invalid_value, schema, "$", 0);
+    const invalid_result = validateValue(invalid_value, schema, "$", 0, &state);
     try expect(invalid_result.valid == false);
     try expect(std.mem.eql(u8, invalid_result.error_message, "missing required field"));
 }
 
 // Test minLength validation
 test "validateValue - minLength validation" {
+    var state = ValidationState{};
     const pool = createTestPool();
     defer ngx_destroy_pool(pool);
 
@@ -794,19 +884,20 @@ test "validateValue - minLength validation" {
     // Valid: string >= 5 chars
     const valid_json_str = "\"Hello\"";
     const valid_value = try cj.decode(ngx_string(valid_json_str));
-    const valid_result = validateValue(valid_value, schema, "$", 0);
+    const valid_result = validateValue(valid_value, schema, "$", 0, &state);
     try expect(valid_result.valid == true);
 
     // Invalid: string < 5 chars
     const invalid_json_str = "\"Hi\"";
     const invalid_value = try cj.decode(ngx_string(invalid_json_str));
-    const invalid_result = validateValue(invalid_value, schema, "$", 0);
+    const invalid_result = validateValue(invalid_value, schema, "$", 0, &state);
     try expect(invalid_result.valid == false);
     try expect(std.mem.eql(u8, invalid_result.error_message, "string too short"));
 }
 
 // Test maxLength validation
 test "validateValue - maxLength validation" {
+    var state = ValidationState{};
     const pool = createTestPool();
     defer ngx_destroy_pool(pool);
 
@@ -818,19 +909,20 @@ test "validateValue - maxLength validation" {
     // Valid: string <= 10 chars
     const valid_json_str = "\"Hello\"";
     const valid_value = try cj.decode(ngx_string(valid_json_str));
-    const valid_result = validateValue(valid_value, schema, "$", 0);
+    const valid_result = validateValue(valid_value, schema, "$", 0, &state);
     try expect(valid_result.valid == true);
 
     // Invalid: string > 10 chars
     const invalid_json_str = "\"This is too long\"";
     const invalid_value = try cj.decode(ngx_string(invalid_json_str));
-    const invalid_result = validateValue(invalid_value, schema, "$", 0);
+    const invalid_result = validateValue(invalid_value, schema, "$", 0, &state);
     try expect(invalid_result.valid == false);
     try expect(std.mem.eql(u8, invalid_result.error_message, "string too long"));
 }
 
 // Test minimum validation
 test "validateValue - minimum validation" {
+    var state = ValidationState{};
     const pool = createTestPool();
     defer ngx_destroy_pool(pool);
 
@@ -842,19 +934,20 @@ test "validateValue - minimum validation" {
     // Valid: number >= 18
     const valid_json_str = "25";
     const valid_value = try cj.decode(ngx_string(valid_json_str));
-    const valid_result = validateValue(valid_value, schema, "$", 0);
+    const valid_result = validateValue(valid_value, schema, "$", 0, &state);
     try expect(valid_result.valid == true);
 
     // Invalid: number < 18
     const invalid_json_str = "15";
     const invalid_value = try cj.decode(ngx_string(invalid_json_str));
-    const invalid_result = validateValue(invalid_value, schema, "$", 0);
+    const invalid_result = validateValue(invalid_value, schema, "$", 0, &state);
     try expect(invalid_result.valid == false);
     try expect(std.mem.eql(u8, invalid_result.error_message, "number below minimum"));
 }
 
 // Test maximum validation
 test "validateValue - maximum validation" {
+    var state = ValidationState{};
     const pool = createTestPool();
     defer ngx_destroy_pool(pool);
 
@@ -866,19 +959,20 @@ test "validateValue - maximum validation" {
     // Valid: number <= 100
     const valid_json_str = "50";
     const valid_value = try cj.decode(ngx_string(valid_json_str));
-    const valid_result = validateValue(valid_value, schema, "$", 0);
+    const valid_result = validateValue(valid_value, schema, "$", 0, &state);
     try expect(valid_result.valid == true);
 
     // Invalid: number > 100
     const invalid_json_str = "150";
     const invalid_value = try cj.decode(ngx_string(invalid_json_str));
-    const invalid_result = validateValue(invalid_value, schema, "$", 0);
+    const invalid_result = validateValue(invalid_value, schema, "$", 0, &state);
     try expect(invalid_result.valid == false);
     try expect(std.mem.eql(u8, invalid_result.error_message, "number above maximum"));
 }
 
 // Test null pointer safety
 test "validateValue - null pointer safety" {
+    var state = ValidationState{};
     const pool = createTestPool();
     defer ngx_destroy_pool(pool);
 
@@ -888,12 +982,40 @@ test "validateValue - null pointer safety" {
     const schema = try cj.decode(ngx_string(schema_json_str));
 
     // Test with null value (should pass gracefully)
-    const result = validateValue(core.nullptr(cjson.cJSON), schema, "$", 0);
+    const result = validateValue(core.nullptr(cjson.cJSON), schema, "$", 0, &state);
     try expect(result.valid == true);
 
     // Test with null schema (should pass gracefully)
     const valid_json_str = "\"test\"";
     const valid_value = try cj.decode(ngx_string(valid_json_str));
-    const result2 = validateValue(valid_value, core.nullptr(cjson.cJSON), "$", 0);
+    const result2 = validateValue(valid_value, core.nullptr(cjson.cJSON), "$", 0, &state);
     try expect(result2.valid == true);
+}
+
+test "a wide object consumes the validation budget even if its fields have no matching rule" {
+    const pool = createTestPool();
+    defer ngx_destroy_pool(pool);
+    var cj = CJSON.init(pool);
+    const schema = try cj.decodeStrict(ngx_string(
+        \\{"properties":{"one":{},"two":{},"three":{}}}
+    ));
+    const body = try cj.decodeStrict(ngx_string(
+        \\{"extra":1}
+    ));
+    var state = ValidationState{ .remaining = 4 };
+    const result = validateValue(body, schema, "$", 0, &state);
+    try expect(!result.valid);
+    try std.testing.expectEqualStrings("validation visit limit exceeded", result.error_message);
+    state = .{ .remaining = 5 };
+    try expect(validateValue(body, schema, "$", 0, &state).valid);
+}
+
+test "schema count constraints reject non-finite and excessive values" {
+    const pool = createTestPool();
+    defer ngx_destroy_pool(pool);
+    var cj = CJSON.init(pool);
+    for ([_][]const u8{ "1e500", "4294967296", "-1", "1.1", "true" }) |token| {
+        const node = try cj.decodeStrict(ngx_string(token));
+        try expect(schemaCount(node) == null);
+    }
 }

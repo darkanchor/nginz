@@ -1,7 +1,9 @@
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
-import { existsSync, rmSync, writeFileSync } from "fs";
+import { checkBothWorkers } from "../two-workers.js";
+import { readFileSync, existsSync, rmSync, writeFileSync } from "fs";
 import {
   startNginz,
+  reloadNginz,
   stopNginz,
   cleanupRuntime,
   TEST_URL,
@@ -1291,5 +1293,35 @@ describe("dynamic-upstreams Phase 5 — drain state is scoped per upstream", () 
     const afterGreen = await fetchClose(`${TEST_URL}/green`, { headers: routeHeaders });
     expect(afterBlue.status).toBe(502);
     expect(afterGreen.status).toBe(200);
+  });
+});
+
+describe("managed round robin with nginx's default keepalive", () => {
+  let runtime;
+
+  beforeAll(async () => {
+    runtime = await startNginz(`tests/${MODULE}/nginx-managed.conf`, MODULE);
+  });
+  afterAll(async () => {
+    await stopNginz();
+    cleanupRuntime(MODULE);
+  });
+
+  test("both workers proxy the replacement and retain it on graceful reload", async () => {
+    const proxy = () => fetchClose(`${TEST_URL}/proxy`);
+    const original = await checkBothWorkers(proxy, "original");
+    const res = await fetchClose(`${TEST_URL}/members`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ peers: [{ address: "127.0.0.1:8891" }] }),
+    });
+    expect(res.status).toBe(200);
+    expect((await res.json()).generation).toBe(1);
+    expect(await checkBothWorkers(proxy, "replacement")).toEqual(original);
+    expect(await checkBothWorkers(proxy, "replacement")).toEqual(original);
+    await reloadNginz();
+    const next = await checkBothWorkers(proxy, "replacement", original);
+    expect(await checkBothWorkers(proxy, "replacement")).toEqual(next);
+    expect(readFileSync(`${runtime}/logs/error.log`, "utf8")).not.toContain("exited on signal");
   });
 });

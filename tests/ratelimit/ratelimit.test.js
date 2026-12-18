@@ -235,6 +235,26 @@ describe("ratelimit module", () => {
     });
   });
 
+  test("independent windows survive reload and report time to the next boundary", async () => {
+    // Start in an even second, away from the minute rollover.
+    await Bun.sleep(2025 - Date.now() % 2000);
+    if (Date.now() % 60000 > 56000) await Bun.sleep(4025);
+    const get = path => fetchClose(`${TEST_URL}/${path}?k=account`);
+    expect((await get("long")).status).toBe(200);
+    expect((await get("minute")).status).toBe(200);
+    const blocked = await get("long");
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get("retry-after")).toBe("2");
+    await reloadNginz();
+    expect((await get("long")).status).toBe(429);
+    await Bun.sleep(2050 - Date.now() % 2000);
+    expect((await get("long")).status).toBe(200);
+    const minute = await get("minute");
+    expect(minute.status).toBe(429);
+    expect(Number(minute.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+    expect((await fetchClose(`${TEST_URL}/minute?k=${"k".repeat(257)}`)).status).toBe(400);
+  }, 12000);
+
   test("reports full-table rejection and preserves counters across two-worker reload", async () => {
     await stopNginz();
     await startNginz(`tests/${MODULE}/nginx-capacity-reload.conf`, MODULE);

@@ -41,31 +41,13 @@ extern fn ngx_http_worker_events_publish_named(
 
 // ── Shared metadata model — must match cache-tags exactly ─────────────────────
 
-const MAX_TAGS: usize = 256;
-const MAX_URIS_PER_TAG: usize = 64;
-const MAX_TAG_LEN: usize = 64;
-const MAX_URI_LEN: usize = 256;
-const CACHE_TAGS_ZONE_SIZE: usize = 8 * 1024 * 1024;
+const MAX_TAGS = shm.cache_tags.MAX_TAGS;
+const MAX_TAG_LEN = shm.cache_tags.MAX_TAG_LEN;
+const CACHE_TAGS_ZONE_SIZE = shm.cache_tags.CACHE_TAGS_ZONE_SIZE;
+const cache_tags_store = shm.cache_tags.cache_tags_store;
+
 const CACHE_PURGE_DEFAULT_ZONE = "default";
 const CACHE_TAGS_CANONICAL_ZONE = "cache_tags_zone";
-
-const TagEntry = extern struct {
-    tag: [MAX_TAG_LEN]u8,
-    tag_len: usize,
-    uris: [MAX_URIS_PER_TAG][MAX_URI_LEN]u8,
-    uri_lens: [MAX_URIS_PER_TAG]usize,
-    uri_count: usize,
-};
-
-const cache_tags_store = extern struct {
-    initialized: ngx_flag_t,
-    tag_count: usize,
-    tags: [MAX_TAGS]TagEntry,
-    tag_used: [MAX_TAGS]u8,
-    capture_invalid_rejected: u64,
-    capture_tag_capacity_rejected: u64,
-    capture_uri_capacity_rejected: u64,
-};
 
 var ngx_http_cache_purge_tags_zone: [*c]core.ngx_shm_zone_t = core.nullptr(core.ngx_shm_zone_t);
 var cache_purge_api_enabled: bool = false;
@@ -637,6 +619,7 @@ fn purge_body_handler(r: [*c]ngx_http_request_t) callconv(.c) void {
             }
 
             shm.ngx_shmtx_lock(&store_shpool.?.*.mutex);
+            store.?.*.reap(shm.cache_tags.nowMs());
             const purged = purge_exact_tag(store.?, target);
             shm.ngx_shmtx_unlock(&store_shpool.?.*.mutex);
 
@@ -748,6 +731,7 @@ fn purge_body_handler(r: [*c]ngx_http_request_t) callconv(.c) void {
         }
 
         shm.ngx_shmtx_lock(&store_shpool.?.*.mutex);
+        store.?.*.reap(shm.cache_tags.nowMs());
         for (0..target_count) |i| {
             const tag_str = tag_bufs.?[i];
             if (tag_str.len == 0 or tag_str.data == null) {

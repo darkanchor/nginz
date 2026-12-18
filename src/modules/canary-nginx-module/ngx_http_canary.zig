@@ -30,6 +30,7 @@ const canary_loc_conf = extern struct {
     enabled: ngx_flag_t,
     percentage: ngx_uint_t, // 0-100
     percentage_set: ngx_flag_t,
+    key_index: ngx_int_t,
     header_name: ngx_str_t,
     header_value: ngx_str_t,
 };
@@ -82,6 +83,13 @@ fn str_eq_ci(a: ngx_str_t, b: ngx_str_t) bool {
     return true;
 }
 
+// The bucket is independent of the percentage, worker and configuration cycle.
+fn rolloutBucket(key: []const u8) !u64 {
+    const digest = try ngx.ssl.sha256(key);
+    const prefix: u64 = std.mem.readInt(u32, digest[0..4], .big);
+    return (prefix * 100) >> 32;
+}
+
 // Determine if request should go to canary
 fn should_route_to_canary(r: [*c]ngx_http_request_t, lccf: *canary_loc_conf) bool {
     // Priority 1: Check header match
@@ -93,22 +101,28 @@ fn should_route_to_canary(r: [*c]ngx_http_request_t, lccf: *canary_loc_conf) boo
         }
     }
 
-    // Priority 2: Percentage-based routing
-    if (lccf.percentage > 0) {
-        // Generate random number 0-99
-        var random_byte: [1]u8 = undefined;
-        if (std.c.getrandom(&random_byte, random_byte.len, 0) != random_byte.len) {
-            ngx.log.ngz_log_error(ngx.log.NGX_LOG_ERR, r.*.connection.*.log, 0, "canary: entropy acquisition failed; routing to stable", .{});
-            return false;
-        }
-        const random_value: u32 = @as(u32, random_byte[0]) * 100 / 256;
+    if (lccf.percentage == 0) return false;
+    if (lccf.percentage == 100) return true;
 
-        if (random_value < lccf.percentage) {
-            return true;
+    if (lccf.key_index >= 0) {
+        const value = http.ngx_http_get_flushed_variable(r, @intCast(lccf.key_index));
+        if (value != null and !value.*.flags.not_found and value.*.flags.len > 0) {
+            const key = core.slicify(u8, value.*.data, value.*.flags.len);
+            const bucket = rolloutBucket(key) catch {
+                ngx.log.ngz_log_error(ngx.log.NGX_LOG_ERR, r.*.connection.*.log, 0, "canary: rollout key hashing failed, routing to stable", .{});
+                return false;
+            };
+            return bucket < lccf.percentage;
         }
     }
 
-    return false;
+    // Retain per-request sampling for missing or empty keys.
+    var random_byte: [1]u8 = undefined;
+    if (std.c.getrandom(&random_byte, random_byte.len, 0) != random_byte.len) {
+        ngx.log.ngz_log_error(ngx.log.NGX_LOG_ERR, r.*.connection.*.log, 0, "canary: entropy acquisition failed, routing to stable", .{});
+        return false;
+    }
+    return @as(u32, random_byte[0]) * 100 / 256 < lccf.percentage;
 }
 
 // Get or create canary decision for this request
@@ -170,6 +184,7 @@ fn create_loc_conf(cf: [*c]ngx_conf_t) callconv(.c) ?*anyopaque {
         p.*.enabled = conf.NGX_CONF_UNSET;
         p.*.percentage = 0;
         p.*.percentage_set = 0;
+        p.*.key_index = conf.NGX_CONF_UNSET;
         p.*.header_name = ngx_str_t{ .len = 0, .data = core.nullptr(u8) };
         p.*.header_value = ngx_str_t{ .len = 0, .data = core.nullptr(u8) };
         return p;
@@ -196,6 +211,8 @@ fn merge_loc_conf(
         c.*.percentage = prev.*.percentage;
         c.*.percentage_set = prev.*.percentage_set;
     }
+
+    if (c.*.key_index == conf.NGX_CONF_UNSET) c.*.key_index = prev.*.key_index;
 
     // Merge header name/value
     if (c.*.header_name.len == 0) {
@@ -224,6 +241,28 @@ fn ngx_conf_set_canary_percentage(
             lccf.*.percentage_set = 1;
         }
     }
+    return conf.NGX_CONF_OK;
+}
+
+fn ngx_conf_set_canary_key(
+    cf: [*c]ngx_conf_t,
+    cmd: [*c]ngx_command_t,
+    loc: ?*anyopaque,
+) callconv(.c) [*c]u8 {
+    _ = cmd;
+    const c = core.castPtr(canary_loc_conf, loc) orelse return conf.NGX_CONF_ERROR;
+    if (c.*.key_index != conf.NGX_CONF_UNSET) return @constCast("is duplicate");
+    var i: ngx_uint_t = 1;
+    const arg = ngx.array.ngx_array_next(ngx_str_t, cf.*.args, &i) orelse return conf.NGX_CONF_ERROR;
+    const key = core.slicify(u8, arg.*.data, arg.*.len);
+    if (key.len < 2 or key[0] != '$') return @constCast("requires a single $variable");
+    for (key[1..]) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_') return @constCast("requires a single $variable");
+    }
+    if (std.ascii.eqlIgnoreCase(key[1..], "ngz_canary")) return @constCast("cannot reference $ngz_canary");
+    var name = ngx_str_t{ .len = key.len - 1, .data = arg.*.data + 1 };
+    c.*.key_index = http.ngx_http_get_variable_index(cf, &name);
+    if (c.*.key_index == NGX_ERROR) return conf.NGX_CONF_ERROR;
     return conf.NGX_CONF_OK;
 }
 
@@ -289,6 +328,14 @@ export const ngx_http_canary_commands = [_]ngx_command_t{
         .post = null,
     },
     ngx_command_t{
+        .name = ngx_string("canary_key"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
+        .set = ngx_conf_set_canary_key,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = 0,
+        .post = null,
+    },
+    ngx_command_t{
         .name = ngx_string("canary_header"),
         .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE2,
         .set = ngx_conf_set_canary_header,
@@ -308,7 +355,12 @@ export var ngx_http_canary_module = ngx.module.make_module(
 const expectEqual = std.testing.expectEqual;
 const expect = std.testing.expect;
 
-test "canary module" {}
+test "rollout buckets use the high 32 bits of SHA-256 in network order" {
+    try expectEqual(@as(u64, 0), try rolloutBucket("user-132"));
+    try expectEqual(@as(u64, 4), try rolloutBucket("user-21"));
+    try expectEqual(@as(u64, 5), try rolloutBucket("user-15"));
+    try expectEqual(@as(u64, 99), try rolloutBucket("user-18"));
+}
 
 test "explicit zero percentage does not inherit" {
     var parent: canary_loc_conf = std.mem.zeroes(canary_loc_conf);

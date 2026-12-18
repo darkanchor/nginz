@@ -6,6 +6,8 @@ Planned selective cache-purge API for operational cache invalidation beyond raw 
 
 **Feature Ready for bounded operator workflows** - the module exposes a real `POST` JSON purge API, exact and prefix invalidation against the shared `cache-tags` metadata store, optional IP/CIDR allowlist authorization, multi-worker metadata mutation, and configurable worker-events fanout when configured. `glob` matching and `signed-token` authorization remain intentionally deferred.
 
+Expired `cache_tags_ttl` mappings count as missing for exact and prefix purges. The result still reports `physical_cache_invalidated: false`.
+
 ### Purpose and Boundaries
 
 This module complements `cache-tags` with an explicit operational purge/control surface. Its goal is to provide targeted invalidation without forcing an external Redis dependency or coupling the response filter to operator workflows.

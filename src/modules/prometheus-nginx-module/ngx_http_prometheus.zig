@@ -53,12 +53,58 @@ const prometheus_metrics_store = extern struct {
 
 var ngx_http_prometheus_zone: [*c]core.ngx_shm_zone_t = core.nullptr(core.ngx_shm_zone_t);
 
-// External nginx timing
-extern var ngx_current_msec: ngx_msec_t;
+const Route = struct {
+    name: ngx_str_t,
+    zone: [*c]core.ngx_shm_zone_t,
+};
+
+const Routes = struct {
+    count: usize,
+    entries: [32]Route,
+};
+
+fn createMain(cf: [*c]ngx_conf_t) callconv(.c) ?*anyopaque {
+    return core.ngz_pcalloc(Routes, cf.*.pool);
+}
 
 const prometheus_loc_conf = extern struct {
     metrics_endpoint: ngx_flag_t,
+    route: ?*Route,
 };
+
+fn setRoute(cf: [*c]ngx_conf_t, _: [*c]ngx_command_t, data: ?*anyopaque) callconv(.c) [*c]u8 {
+    const loc = core.castPtr(prometheus_loc_conf, data) orelse return conf.NGX_CONF_ERROR;
+    if (loc.*.route != null) return @constCast("is duplicate");
+    const main = core.castPtr(Routes, conf.ngx_http_conf_get_module_main_conf(cf, &ngx_http_prometheus_module)) orelse return conf.NGX_CONF_ERROR;
+    var i: ngx_uint_t = 1;
+    const arg = ngx.array.ngx_array_next(ngx_str_t, cf.*.args, &i) orelse return conf.NGX_CONF_ERROR;
+    const name = ngx.string.make_slice(arg.*);
+    if (name.len == 0 or name.len > 48) return @constCast("requires a label of 1 to 48 bytes");
+    for (name) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return @constCast("requires a literal route label");
+    }
+    for (main.*.entries[0..main.*.count]) |*route| {
+        if (ngx.string.eql(route.name, arg.*)) {
+            loc.*.route = route;
+            return conf.NGX_CONF_OK;
+        }
+    }
+    if (main.*.count == main.*.entries.len) return @constCast("exceeds 32 route groups");
+    // A zone is keyed by the exact label. Reordering the configuration
+    // cannot rename samples, even as the previous workers drain.
+    const prefix = "prometheus_route:";
+    const raw = core.castPtr(u8, core.ngx_pnalloc(cf.*.pool, prefix.len + name.len)) orelse return conf.NGX_CONF_ERROR;
+    @memcpy(raw[0..prefix.len], prefix);
+    @memcpy(raw[prefix.len..][0..name.len], name);
+    var key = ngx_str_t{ .data = raw, .len = prefix.len + name.len };
+    const zone = shm.ngx_shared_memory_add(cf, &key, PROMETHEUS_ZONE_SIZE, @constCast(&ngx_http_prometheus_module)) orelse return conf.NGX_CONF_ERROR;
+    zone.*.init = ngx_http_prometheus_zone_init;
+    const route = &main.*.entries[main.*.count];
+    main.*.count += 1;
+    route.* = .{ .name = arg.*, .zone = zone };
+    loc.*.route = route;
+    return conf.NGX_CONF_OK;
+}
 
 const ngx_http_variable_value_t = http.ngx_http_variable_value_t;
 
@@ -80,6 +126,10 @@ fn incrementCounter(counter: *u64, amount: u64) void {
 
 fn snapshotMetrics() ?prometheus_metrics_store {
     const store = getMetricsStore() orelse return null;
+    return snapshotStore(store);
+}
+
+fn snapshotStore(store: [*c]prometheus_metrics_store) prometheus_metrics_store {
     var snapshot = std.mem.zeroes(prometheus_metrics_store);
     snapshot.initialized = store.*.initialized;
     snapshot.requests_total = loadCounter(&store.*.requests_total);
@@ -193,6 +243,7 @@ fn merge_loc_conf(
     const prev = core.castPtr(prometheus_loc_conf, parent) orelse return conf.NGX_CONF_OK;
     const c = core.castPtr(prometheus_loc_conf, child) orelse return conf.NGX_CONF_OK;
 
+    if (c.*.route == null) c.*.route = prev.*.route;
     if (c.*.metrics_endpoint == 0) {
         c.*.metrics_endpoint = prev.*.metrics_endpoint;
     }
@@ -243,6 +294,34 @@ fn formatU64(buf: []u8, value: u64) []const u8 {
 }
 
 // Content handler for /metrics endpoint
+fn renderRoutes(out: []u8, routes: []const Route) !usize {
+    if (routes.len == 0) return 0;
+    var n: usize = 0;
+    n += (try std.fmt.bufPrint(out[n..], "\n# TYPE nginx_http_route_requests_total counter\n", .{})).len;
+    for (routes) |route| {
+        const store = core.castPtr(prometheus_metrics_store, route.zone.*.data) orelse return error.MissingZone;
+        const label = ngx.string.make_slice(route.name);
+        const classes = [_]*const u64{ &store.*.requests_1xx, &store.*.requests_2xx, &store.*.requests_3xx, &store.*.requests_4xx, &store.*.requests_5xx };
+        for (classes, 1..) |counter, code| {
+            n += (try std.fmt.bufPrint(out[n..], "nginx_http_route_requests_total{{route=\"{s}\",status=\"{d}xx\"}} {d}\n", .{ label, code, loadCounter(counter) })).len;
+        }
+    }
+    n += (try std.fmt.bufPrint(out[n..], "\n# TYPE nginx_http_route_request_duration_seconds histogram\n", .{})).len;
+    for (routes) |route| {
+        const store = core.castPtr(prometheus_metrics_store, route.zone.*.data) orelse return error.MissingZone;
+        const counts = snapshotStore(store);
+        const label = ngx.string.make_slice(route.name);
+        const prefix = "nginx_http_route_request_duration_seconds";
+        for (HISTOGRAM_BUCKET_LABELS, counts.histogram_buckets) |le, count| {
+            n += (try std.fmt.bufPrint(out[n..], prefix ++ "_bucket{{route=\"{s}\",le=\"{s}\"}} {d}\n", .{ label, le, count })).len;
+        }
+        n += (try std.fmt.bufPrint(out[n..], prefix ++ "_bucket{{route=\"{s}\",le=\"+Inf\"}} {d}\n", .{ label, counts.histogram_inf })).len;
+        n += (try std.fmt.bufPrint(out[n..], prefix ++ "_sum{{route=\"{s}\"}} {d}.{d:0>3}\n", .{ label, counts.histogram_sum / 1000, counts.histogram_sum % 1000 })).len;
+        n += (try std.fmt.bufPrint(out[n..], prefix ++ "_count{{route=\"{s}\"}} {d}\n", .{ label, counts.histogram_count })).len;
+    }
+    return n;
+}
+
 export fn ngx_http_prometheus_handler(
     r: [*c]ngx_http_request_t,
 ) callconv(.c) ngx_int_t {
@@ -257,7 +336,8 @@ export fn ngx_http_prometheus_handler(
     r.*.headers_out.content_type_len = content_type.len;
 
     // Allocate a large buffer for metrics output
-    const max_response_len: usize = 8192;
+    const main = core.castPtr(Routes, conf.ngx_http_get_module_main_conf(r, &ngx_http_prometheus_module)) orelse return NGX_ERROR;
+    const max_response_len: usize = 8192 + main.*.count * 4096;
     const buf_mem = core.ngx_pnalloc(r.*.pool, max_response_len) orelse return NGX_ERROR;
     const buf_ptr = core.castPtr(u8, buf_mem) orelse return NGX_ERROR;
     var pos: usize = 0;
@@ -360,6 +440,8 @@ export fn ngx_http_prometheus_handler(
     appendNum(buf_ptr, &pos, snapshot.histogram_count);
     appendStr(buf_ptr, &pos, "\n");
 
+    pos += renderRoutes(buf_ptr[pos..max_response_len], main.*.entries[0..main.*.count]) catch return NGX_ERROR;
+
     // Set content length
     r.*.headers_out.status = 200;
     r.*.headers_out.content_length_n = @intCast(pos);
@@ -410,11 +492,26 @@ fn ngx_http_prometheus_log_handler(
 
     const store = getMetricsStore() orelse return NGX_OK;
 
+    // r->start_sec is wall time. ngx_current_msec may be monotonic.
+    const now = core.ngx_timeofday() orelse return NGX_OK;
+    const current: u64 = @as(u64, @intCast(now.*.sec)) * 1000 + now.*.msec;
+    const start: u64 = @as(u64, @intCast(r.*.start_sec)) * 1000 + r.*.start_msec;
+    const elapsed = current -| start;
+    record(store, r.*.headers_out.status, elapsed);
+    if (lccf) |loc| {
+        if (loc.*.route) |route| {
+            const grouped = core.castPtr(prometheus_metrics_store, route.zone.*.data) orelse return NGX_ERROR;
+            record(grouped, r.*.headers_out.status, elapsed);
+        }
+    }
+    return NGX_OK;
+}
+
+fn record(store: [*c]prometheus_metrics_store, status: ngx_uint_t, duration_ms: u64) void {
     // Increment total counter
     incrementCounter(&store.*.requests_total, 1);
 
     // Increment status-specific counter
-    const status = r.*.headers_out.status;
     if (status >= 100 and status < 200) {
         incrementCounter(&store.*.requests_1xx, 1);
     } else if (status >= 200 and status < 300) {
@@ -426,11 +523,6 @@ fn ngx_http_prometheus_log_handler(
     } else if (status >= 500 and status < 600) {
         incrementCounter(&store.*.requests_5xx, 1);
     }
-
-    // Calculate request duration in milliseconds
-    const start_time_ms: u64 = @as(u64, @intCast(r.*.start_sec)) * 1000 + r.*.start_msec;
-    const current_ms: u64 = ngx_current_msec;
-    const duration_ms: u64 = if (current_ms >= start_time_ms) current_ms - start_time_ms else 0;
 
     // Update histogram buckets (cumulative)
     const shared_buckets: *[HISTOGRAM_BUCKETS.len]u64 = @ptrCast(&store.*.histogram_buckets);
@@ -444,8 +536,6 @@ fn ngx_http_prometheus_log_handler(
     incrementCounter(&store.*.histogram_inf, 1);
     incrementCounter(&store.*.histogram_sum, duration_ms);
     incrementCounter(&store.*.histogram_count, 1);
-
-    return NGX_OK;
 }
 
 fn postconfiguration(cf: [*c]ngx_conf_t) callconv(.c) ngx_int_t {
@@ -485,7 +575,7 @@ fn postconfiguration(cf: [*c]ngx_conf_t) callconv(.c) ngx_int_t {
 export const ngx_http_prometheus_module_ctx = ngx_http_module_t{
     .preconfiguration = null,
     .postconfiguration = postconfiguration,
-    .create_main_conf = null,
+    .create_main_conf = createMain,
     .init_main_conf = null,
     .create_srv_conf = null,
     .merge_srv_conf = null,
@@ -498,6 +588,14 @@ export const ngx_http_prometheus_commands = [_]ngx_command_t{
         .name = ngx_string("prometheus_metrics"),
         .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_NOARGS,
         .set = ngx_conf_set_prometheus_endpoint,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = 0,
+        .post = null,
+    },
+    ngx_command_t{
+        .name = ngx_string("prometheus_route"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
+        .set = setRoute,
         .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
         .offset = 0,
         .post = null,

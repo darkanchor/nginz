@@ -6,6 +6,7 @@ const expectEqual = std.testing.expectEqual;
 const u_char = core.u_char;
 pub const ngx_str_t = core.ngx_str_t;
 pub const ngx_keyval_t = ngx.ngx_keyval_t;
+pub extern fn ngx_escape_json(dst: [*c]u8, src: [*c]const u8, size: usize) callconv(.c) usize;
 
 pub inline fn ngx_string(str: []const u8) ngx_str_t {
     return ngx_str_t{ .len = str.len, .data = @constCast(str.ptr) };

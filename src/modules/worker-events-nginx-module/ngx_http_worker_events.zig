@@ -505,6 +505,7 @@ fn handle_inspect(r: [*c]ngx_http_request_t) ngx_int_t {
     var channel_filter: ngx_str_t = lccf.*.default_channel;
     var type_filter: ngx_str_t = ngx_null_str;
     var since_generation: u64 = 0;
+    var has_since = false;
     var limit_count: ngx_uint_t = 0;
 
     // Parse query args for channel filter
@@ -537,7 +538,9 @@ fn handle_inspect(r: [*c]ngx_http_request_t) ngx_int_t {
                 type_filter.len = @intCast(value.len);
                 type_filter.data = @constCast(value.ptr);
             } else if (std.mem.eql(u8, key, "since")) {
-                since_generation = std.fmt.parseInt(u64, value, 10) catch 0;
+                since_generation = std.fmt.parseInt(u64, value, 10) catch
+                    return send_json_response(r, http.NGX_HTTP_BAD_REQUEST, ngx_string("{\"module\":\"worker_events\",\"status\":\"error\",\"error\":\"invalid since\"}"));
+                has_since = true;
             } else if (std.mem.eql(u8, key, "limit")) {
                 limit_count = std.fmt.parseInt(ngx_uint_t, value, 10) catch 0;
             }
@@ -547,7 +550,7 @@ fn handle_inspect(r: [*c]ngx_http_request_t) ngx_int_t {
     // Access shared memory
     const zone = lccf.*.zone;
     const store = get_store(zone) orelse {
-        const body = ngx_string("{\"module\":\"worker_events\",\"zone\":\"\",\"channel\":\"\",\"capacity\":0,\"oldest_generation\":0,\"newest_generation\":0,\"dropped_events\":0,\"last_publish_msec\":0,\"events\":[]}");
+        const body = ngx_string("{\"module\":\"worker_events\",\"zone\":\"\",\"channel\":\"\",\"type\":\"\",\"capacity\":0,\"history_gap\":false,\"oldest_generation\":0,\"newest_generation\":0,\"dropped_events\":0,\"last_publish_msec\":0,\"events\":[]}");
         return send_json_response(r, http.NGX_HTTP_OK, body);
     };
 
@@ -557,8 +560,7 @@ fn handle_inspect(r: [*c]ngx_http_request_t) ngx_int_t {
 
     // Lock and snapshot
     shm.ngx_shmtx_lock(&shpool.*.mutex);
-    defer shm.ngx_shmtx_unlock(&shpool.*.mutex);
-
+    const published = store.*.last_publish_msec;
     const oldest_gen = store.*.oldest_generation;
     const newest_gen = store.*.newest_generation;
     const dropped = store.*.dropped_events;
@@ -576,6 +578,10 @@ fn handle_inspect(r: [*c]ngx_http_request_t) ngx_int_t {
         core.castPtr(WorkerEventEntry, core.ngx_palloc(r.*.pool, max_matched * @sizeOf(WorkerEventEntry)))
     else
         null;
+    if (max_matched > 0 and matched_buf_opt == null) {
+        shm.ngx_shmtx_unlock(&shpool.*.mutex);
+        return http.NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
     var matched_count: usize = 0;
 
     if (retained > 0) {
@@ -632,9 +638,18 @@ fn handle_inspect(r: [*c]ngx_http_request_t) ngx_int_t {
         }
     }
 
-    // Render JSON response (unlocked)
-    // Estimate size: ~200 bytes overhead + matched_count * ~800 bytes
-    const est_size: usize = 256 + matched_count * 900;
+    shm.ngx_shmtx_unlock(&shpool.*.mutex);
+
+    // The cursor is exclusive. The oldest retained generation immediately
+    // following it still represents continuous history, even after wrap.
+    const gap = has_since and since_generation < oldest_gen -| 1;
+    // Account for escaped bytes, even on an empty match. All reads below
+    // are from the request snapshot or the location's configuration.
+    var est_size: usize = 384 + 6 * (lccf.*.zone_name.len + channel_filter.len + type_filter.len);
+    for (0..matched_count) |i| {
+        const entry: *const WorkerEventEntry = @ptrCast(&matched_buf_opt.?[i]);
+        est_size += 80 + json_escape_len(entry.event_type[0..entry.type_len]) + json_escape_len(entry.payload[0..entry.payload_len]);
+    }
     const buf_mem_raw = core.ngx_pnalloc(r.*.pool, est_size) orelse return NGX_ERROR;
     const buf_mem: [*c]u8 = @ptrCast(@alignCast(buf_mem_raw));
     var w: [*]u8 = buf_mem;
@@ -657,6 +672,10 @@ fn handle_inspect(r: [*c]ngx_http_request_t) ngx_int_t {
     append(&w, w_end, "\"channel\":\"");
     append_json_escaped_ngx_str(&w, w_end, channel_filter);
     append(&w, w_end, "\",");
+    append(&w, w_end, "\"type\":\"");
+    append_json_escaped_ngx_str(&w, w_end, type_filter);
+    append(&w, w_end, "\",\"history_gap\":");
+    append(&w, w_end, if (gap) "true," else "false,");
     append(&w, w_end, "\"capacity\":");
     {
         var nbuf: [20]u8 = undefined;
@@ -684,7 +703,7 @@ fn handle_inspect(r: [*c]ngx_http_request_t) ngx_int_t {
     append(&w, w_end, ",\"last_publish_msec\":");
     {
         var nbuf: [20]u8 = undefined;
-        const n = write_u64_into(&nbuf, @as(u64, @bitCast(store.*.last_publish_msec)));
+        const n = write_u64_into(&nbuf, @as(u64, @bitCast(published)));
         append(&w, w_end, nbuf[0..n]);
     }
     append(&w, w_end, ",\"events\":[");

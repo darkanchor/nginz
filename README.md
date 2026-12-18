@@ -248,20 +248,20 @@ make install
 |--------|-------------|
 | **echoz** | Echo/response module with variable interpolation and filters |
 | **jwt** | JWT validation (HS256), claims extraction |
-| **jsonschema** | JSON Schema request/response validation |
-| **graphql** | Query depth limiting, introspection control |
-| **transform** | JSON path extraction and transformation |
+| **jsonschema** | Validate JSON requests, array items and allowed object properties |
+| **graphql** | Operation selection, fragment-aware depth and field limits, and exact introspection checks |
+| **transform** | Extract a single JSON response path or project named fields with bounded input and output |
 | **waf** | SQL injection and XSS pattern detection |
-| **canary** | Traffic splitting (percentage, header, cookie routing) |
-| **consul** | Service discovery and KV store integration |
-| **redis** | Redis commands via RESP protocol |
+| **canary** | Stable rollouts by nginx variable, per-request sampling and a header override |
+| **consul** | Service discovery and KV reads over HTTP or verified HTTPS |
+| **redis** | RESP commands with ACL authentication, variable keys and per-location timeouts |
 | **requestid** | UUID4 generation and X-Request-ID propagation |
-| **ratelimit** | Fixed window rate limiting per IP |
-| **circuit-breaker** | Failure detection with half-open recovery |
-| **prometheus** | Native /metrics endpoint with histograms |
-| **cache-tags** | Tag-based cache invalidation |
+| **ratelimit** | Configurable fixed windows, variable keys and costs, shared budgets and Retry-After |
+| **circuit-breaker** | Failure status ranges and single-probe half-open recovery |
+| **prometheus** | Shared status totals and duration histograms with optional route labels |
+| **cache-tags** | Shared tag index with optional expiry and slot reclamation |
 | **cache-purge** | Operator-facing exact/prefix tag invalidation API backed by `cache-tags`, with IP/CIDR allowlist auth, multi-worker mutation, and optional worker-events fanout |
-| **acme** | Let's Encrypt certificate automation for single-domain HTTP-01 issuance with live Pebble/challtestsrv validation |
+| **acme** | Single-domain HTTP-01 issuance with shared trigger progress and retry timing |
 | **nftset** | nftables-backed IP allow/block checks via raw Netlink lookup |
 | **oidc** | OpenID Connect SSO with PKCE and RS256 ID token verification |
 | **pgrest** | PostgreSQL REST API with JWT auth, content negotiation (JSON/CSV/XML) |
@@ -269,7 +269,7 @@ make install
 | **dynamic-upstreams** | Live upstream snapshot replacement with GET/PUT control API, static-file polling, worker-events activation fanout, health-aware activation, and Consul-backed reconciliation with last-good preservation on refresh failure |
 | **upstream-balancer** | Sticky upstream peer selection with cookie/header affinity, fallback control, cookie issuance, health-aware eligibility, and runtime peer-source handoff for dynamic snapshots |
 | **wechatpay** | WeChat Pay signature signing and verification |
-| **worker-events** | Cross-worker shared-memory event ring with publish/inspect API, overflow accounting, publish auth, and real native consumers in healthcheck, cache-purge, and dynamic-upstreams |
+| **worker-events** | Cross-worker shared-memory event ring with publish/inspect API, type filters, history gaps, publish auth, and real native consumers in healthcheck, cache-purge, and dynamic-upstreams |
 
 ### Implemented with Limitations (0)
 

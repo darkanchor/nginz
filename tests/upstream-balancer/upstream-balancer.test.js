@@ -258,8 +258,7 @@ describe("upstream-balancer config validation", () => {
         { stdout: "pipe", stderr: "pipe" }
       );
       // nginx prints "test failed" to stderr when a config error is detected.
-      // (nginz wraps main_nginx as void, so the integer return value is not
-      // propagated to the process exit code; check the output text instead.)
+      expect(result.exitCode).toBe(1);
       const stderr = result.stderr.toString();
       expect(stderr).toContain("test failed");
     } finally {

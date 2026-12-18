@@ -52,6 +52,10 @@ const consul_loc_conf = extern struct {
     token: ngx_str_t,
     passing_only: ngx_flag_t,
     ups: http.ngx_http_upstream_conf_t,
+    tls: ngx_flag_t,
+    tls_name: ngx_str_t,
+    trusted_certificate: ngx_str_t,
+    read_timeout: core.ngx_msec_t,
 };
 
 // Per-request context
@@ -177,6 +181,8 @@ fn init_upstream_conf(cf: [*c]http.ngx_http_upstream_conf_t) void {
 fn create_loc_conf(cf: [*c]ngx_conf_t) callconv(.c) ?*anyopaque {
     if (core.ngz_pcalloc_c(consul_loc_conf, cf.*.pool)) |p| {
         p.*.port = 8500;
+        p.*.tls = conf.NGX_CONF_UNSET;
+        p.*.read_timeout = conf.NGX_CONF_UNSET_MSEC;
         p.*.enabled = 0;
         p.*.host = ngx.string.ngx_null_str;
         p.*.service_name = ngx.string.ngx_null_str;
@@ -200,10 +206,39 @@ fn merge_loc_conf(
     const prev = core.castPtr(consul_loc_conf, parent) orelse return conf.NGX_CONF_OK;
     const c = core.castPtr(consul_loc_conf, child) orelse return conf.NGX_CONF_OK;
 
-    if (c.*.host.len == 0) c.*.host = prev.*.host;
+    if (c.*.host.len == 0) {
+        c.*.host = prev.*.host;
+        c.*.port = prev.*.port;
+    }
     if (c.*.token.len == 0) c.*.token = prev.*.token;
     if (c.*.dc.len == 0) c.*.dc = prev.*.dc;
-    if (c.*.port == 8500 and prev.*.port != 8500) c.*.port = prev.*.port;
+    if (c.*.tls == conf.NGX_CONF_UNSET) c.*.tls = if (prev.*.tls == conf.NGX_CONF_UNSET) 0 else prev.*.tls;
+    if (c.*.read_timeout == conf.NGX_CONF_UNSET_MSEC) c.*.read_timeout = if (prev.*.read_timeout == conf.NGX_CONF_UNSET_MSEC) 10000 else prev.*.read_timeout;
+    if (c.*.read_timeout == 0) return @constCast("consul_read_timeout must be positive");
+    c.*.ups.read_timeout = c.*.read_timeout;
+    if (c.*.trusted_certificate.len == 0) c.*.trusted_certificate = prev.*.trusted_certificate;
+    if (c.*.tls_name.len == 0) c.*.tls_name = prev.*.tls_name;
+    if (c.*.tls_name.len != 0) {
+        for (ngx.string.make_slice(c.*.tls_name)) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and ch != '.' and ch != '-') return @constCast("invalid consul_tls_name");
+        }
+    }
+    if (c.*.enabled == 1 and c.*.tls == 1) {
+        const client = core.ngz_pcalloc_c(ngx.ssl.ngx_ssl_t, cf.*.pool) orelse return conf.NGX_CONF_ERROR;
+        if (!ngx.ssl.configure_verified_client(cf, client)) return conf.NGX_CONF_ERROR;
+        if (c.*.trusted_certificate.len != 0 and !ngx.ssl.add_trusted_certificate(cf, client, &c.*.trusted_certificate))
+            return conf.NGX_CONF_ERROR;
+        c.*.ups.ssl = client;
+        c.*.ups.ssl_verify = 1;
+        c.*.ups.ssl_server_name = 1;
+        if (c.*.tls_name.len != 0) {
+            const literal = core.ngz_pcalloc_c(http.ngx_http_complex_value_t, cf.*.pool) orelse return conf.NGX_CONF_ERROR;
+            literal.*.value = c.*.tls_name;
+            c.*.ups.ssl_name = literal;
+        }
+    } else if (c.*.enabled == 1 and (c.*.trusted_certificate.len > 0 or c.*.tls_name.len > 0)) {
+        return @constCast("Consul certificate and name require consul_tls on");
+    }
 
     // Setup upstream headers hash
     if (c.*.enabled == 1) {
@@ -367,7 +402,7 @@ fn build_consul_request(rctx: [*c]consul_request_ctx, pool: [*c]ngx_pool_t) !ngx
         .catalog => if (!writer.append("/v1/catalog/services")) return ConsulError.RequestTooLarge,
     }
 
-    const host = core.slicify(u8, lccf.*.host.data, lccf.*.host.len);
+    const host = ngx.string.make_slice(if (lccf.*.tls_name.len > 0) lccf.*.tls_name else lccf.*.host);
     if (std.mem.indexOfAny(u8, host, "\r\n") != null) return ConsulError.ParseError;
     if (!writer.append(" HTTP/1.1\r\nHost: ") or !writer.append(host)) return ConsulError.RequestTooLarge;
     if (lccf.*.port != 80) {
@@ -886,7 +921,7 @@ fn create_upstream(
         r.*.upstream.*.resolved = resolved;
         r.*.upstream.*.resolved.*.host = lccf.*.host;
         r.*.upstream.*.resolved.*.port = @intCast(lccf.*.port);
-        r.*.upstream.*.flags.ssl = false;
+        r.*.upstream.*.flags.ssl = lccf.*.tls == 1;
         r.*.upstream.*.resolved.*.naddrs = 1;
 
         if (core.ngz_pcalloc_c(ngx_chain_t, r.*.pool)) |chain| {
@@ -1193,6 +1228,38 @@ export const ngx_http_consul_module_ctx = ngx_http_module_t{
 };
 
 export const ngx_http_consul_commands = [_]ngx_command_t{
+    ngx_command_t{
+        .name = ngx_string("consul_tls"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
+        .set = conf.ngx_conf_set_flag_slot,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = @offsetOf(consul_loc_conf, "tls"),
+        .post = null,
+    },
+    ngx_command_t{
+        .name = ngx_string("consul_tls_name"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
+        .set = conf.ngx_conf_set_str_slot,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = @offsetOf(consul_loc_conf, "tls_name"),
+        .post = null,
+    },
+    ngx_command_t{
+        .name = ngx_string("consul_trusted_certificate"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
+        .set = conf.ngx_conf_set_str_slot,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = @offsetOf(consul_loc_conf, "trusted_certificate"),
+        .post = null,
+    },
+    ngx_command_t{
+        .name = ngx_string("consul_read_timeout"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
+        .set = conf.ngx_conf_set_msec_slot,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = @offsetOf(consul_loc_conf, "read_timeout"),
+        .post = null,
+    },
     ngx_command_t{
         .name = ngx_string("consul_services"),
         .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,

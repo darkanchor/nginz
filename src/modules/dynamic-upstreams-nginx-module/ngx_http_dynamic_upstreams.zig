@@ -36,7 +36,7 @@ extern var ngx_http_core_module: ngx_module_t;
 extern var ngx_http_upstream_module: ngx_module_t;
 extern var ngx_worker: ngx_uint_t;
 
-extern fn upstream_balancer_ensure_hook(
+extern fn upstream_balancer_install_hook(
     us: [*c]ngx_http_upstream_srv_conf_t,
 ) callconv(.c) ngx_int_t;
 
@@ -763,15 +763,9 @@ fn postconfiguration(cf: [*c]ngx_conf_t) callconv(.c) ngx_int_t {
             managed_ducf_count += 1;
         }
 
-        // Install the balancer's init_peer wrapper (needed so peer source is used)
-        if (upstream_balancer_ensure_hook(uscf) != core.NGX_OK) {
-            ngx.log.ngz_log_error(ngx.log.NGX_LOG_ERR, cf.*.log, 0, "dynamic_upstreams: upstream_balancer_ensure_hook failed\x00", .{});
-            return core.NGX_ERROR;
-        }
-
         // Register this module as the peer source for this upstream
         if (upstream_balancer_register_peer_source(uscf, ducf, &du_vtable) != core.NGX_OK) {
-            ngx.log.ngz_log_error(ngx.log.NGX_LOG_ERR, cf.*.log, 0, "dynamic_upstreams: register_peer_source failed\x00", .{});
+            ngx.log.ngz_log_error(ngx.log.NGX_LOG_ERR, cf.*.log, 0, "dynamic_upstreams: balancer hook missing, check upstream directive order\x00", .{});
             return core.NGX_ERROR;
         }
     }
@@ -817,6 +811,7 @@ fn set_dynamic_upstreams_managed(
 
     if (ducf.*.managed != 0) return conf.NGX_CONF_OK; // already configured
 
+    if (upstream_balancer_install_hook(uscf) != core.NGX_OK) return conf.NGX_CONF_ERROR;
     ducf.*.managed = 1;
 
     // Build zone name "du:<upstream_name>"

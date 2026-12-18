@@ -1,19 +1,49 @@
 ## Transform Module
 
-JSON response transformation using JSON path extraction.
+JSON response transformation using single-path extraction or named field projection.
 
 ### Status
 
-**Implemented** - Basic functionality complete
+**Implemented**
 
 ### Features
 
 - **JSON Path Extraction**: Extract nested values from JSON responses
 - **Path Syntax**: Supports `$.data.items`, `$.items.0` notation
-- **Passthrough**: Non-JSON responses pass through unchanged
-- **Graceful Fallback**: Returns original response if path not found
+- Single-path extraction retains the original fallback. Field projection returns only the requested fields.
 
 ### Directives
+
+#### transform_field
+
+`transform_field name $.path;` in a `location` adds a required output field.
+Choose up to 32 unique names and up to 32 segments per path. Names and
+segments are 1–255 ASCII letters, digits, underscores or hyphens. Digits-only
+segments are zero-based array indices up to 2147483647. Object names match
+case-sensitively. Paths compile at configuration time. A nested location
+inherits its parent's transform unless it specifies its own. Mixing both
+modes at the same level fails configuration.
+
+```nginx
+location /summary {
+    proxy_pass http://backend/users;
+    proxy_set_header Accept-Encoding "";
+    transform_field firstName $.data.users.0.name;
+    transform_field count $.data.total;
+    transform_response_max_size 1m;
+}
+```
+
+This maps the example below to `{"firstName":"Alice","count":2}`.
+Selected subtrees include all descendants. Projection accepts only plain
+`application/json` with a known length. Other media types, content encoding,
+unknown or excessive length, or a limit below two bytes return an empty 502.
+The filter consumes memory and file buffers, including subrequest chains.
+It removes source validators and checks the encoded size before allocation.
+Strict parsing rejects duplicate keys and trailing data. JSON types, escapes,
+and exact numeric tokens survive projection. A missing path, parse failure
+or output above the same size limit yields `{}` with the already-sent
+status. No original or partial document is forwarded on failure.
 
 #### transform_response
 
@@ -109,7 +139,7 @@ http {
 | `$.items.0` | Array index (0-based) |
 | `$.data.items.0.name` | Deeply nested with array |
 
-### Behavior
+### Single-path behavior
 
 - **Non-JSON**: Responses without `application/json` content-type pass through unchanged
 - **Invalid Path**: If path doesn't exist, original response is returned

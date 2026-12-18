@@ -27,18 +27,33 @@ Automatic SSL certificate provisioning and renewal using the ACME protocol (RFC 
 - [x] Docker-backed live HTTP-01 issuance against Pebble + challtestsrv, including real validation on port 80 and persisted `account.key` / `fullchain.pem` / `privkey.pem` output
 
 #### Current Limitations
-- Error recovery is still simple; repeated trigger calls advance the state machine but do not implement rich retry/backoff policy
+- The scheduler must handle transport failures and terminal errors.
 - Verified issuance coverage is currently the single-domain HTTP-01 path; multi-identifier/SAN orders are not yet exercised by the live suite
-- Shared session/challenge state is nginx-shared-memory backed, but live coverage is still limited to a sequential trigger-driven Pebble harness rather than concurrent trigger stress
+- The mock holds an order across worker reload and a transient authorization failure. Pebble covers full HTTP-01 issuance.
 
-#### Pending Features
+#### Shared issuance
 - [x] End-to-end testing with Pebble + challtestsrv
 - [x] Multi-worker support for trigger-progress/challenge state via shm-backed per-domain sessions
-- [ ] Error recovery and retry logic
+
+### Trigger progress and retries
+
+`X-ACME-Step` names the shared step at the start of a trigger, such as
+`need_order` or `need_authorization`. Read the JSON `status` on every call.
+
+- `initialized` and `started` mean the scheduler should keep calling the trigger.
+- `busy` means another request owns that domain's step. Wait for `Retry-After`
+  seconds. Overlapping requests share the current order across workers and
+  graceful reloads. An abandoned claim expires after five minutes.
+- `retry` follows a CA 429 or 5xx response. Wait for `Retry-After` seconds
+  before calling again. The shared session enforces a delay of 1–3600
+  seconds from a numeric CA hint, defaulting to one second. If the CA
+  omits a fresh nonce, one trigger obtains it before resuming the same step.
+- Stop on `complete`. Investigate `error` and transport failures separately.
+  The trigger does not run a background scheduler.
 
 #### Renewal Strategy
 
-Renewal is handled externally via the trigger endpoint - no internal timer needed:
+Run an external job that repeats the trigger until completion. One call advances a single step.
 
 ```bash
 # Cron job (recommended)

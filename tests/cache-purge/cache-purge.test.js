@@ -838,3 +838,45 @@ describe("cache-purge Phase 3 - prefix worker-events notifications", () => {
     expect(payload.purged).toBeGreaterThanOrEqual(2);
   });
 });
+
+describe("cache tag expiry shared across workers", () => {
+  beforeAll(async () => {
+    await startNginz(`tests/${MODULE}/nginx-expiry.conf`, MODULE);
+  });
+  afterAll(async () => {
+    await stopNginz();
+    cleanupRuntime(MODULE);
+  });
+
+  test("recapture refreshes one tag and expired slots are reusable after reload", async () => {
+    async function capture(tags, path = "temporary") {
+      const res = await fetchClose(`${TEST_URL}/${path}?tag=${tags}`);
+      expect(res.status).toBe(200);
+      await res.text();
+    }
+    const list = async () => (await (await fetchClose(`${TEST_URL}/cache-tags`)).json()).tags;
+    for (let i = 0; i < 8; i++) {
+      await capture(Array.from({ length: 32 }, (_, j) => `ttl-${i*32+j}`).join(","));
+    }
+    expect(await list()).toHaveLength(256);
+    await Bun.sleep(620);
+    await capture("ttl-1");
+    await reloadNginz();
+    await Bun.sleep(300);
+    await capture("permanent", "api");
+    const active = await list();
+    expect(active.map(t => t.tag).sort()).toEqual(["permanent", "ttl-1"]);
+    expect(active.find(t => t.tag === "ttl-1").uris).toBe(1);
+    const missing = await (await purge(["ttl-255"])).json();
+    expect(missing.missing).toBe(1);
+    expect(missing.physical_cache_invalidated).toBe(false);
+    await Bun.sleep(600);
+    const result = await (await fetchClose(`${TEST_URL}/prefix`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({targets: ["ttl-"]}),
+    })).json();
+    expect(result.purged).toBe(0);
+    expect(result.physical_cache_invalidated).toBe(false);
+    expect(await list()).toEqual([{ tag: "permanent", uris: 1 }]);
+  });
+});

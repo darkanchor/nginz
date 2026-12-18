@@ -53,6 +53,21 @@ nginx_http_request_duration_seconds_count 12345
 
 ### Directives
 
+#### prometheus_route
+
+Use `prometheus_route api;` inside a location to group requests by a
+literal name. Names accept 1–48 ASCII letters, digits, underscores, dots
+or hyphens. Up to 32 distinct names are allowed. Nested locations inherit
+the group and multiple locations can share it. Each group uses a 64 KiB
+shared zone keyed by its name. The same label keeps its counts across a
+graceful reload. A new label starts at zero.
+
+The exporter adds `nginx_http_route_requests_total` with `route` and
+`status` labels and the `nginx_http_route_request_duration_seconds`
+histogram with the existing buckets. Global totals still include ungrouped
+traffic. Scrapes and subrequests are excluded. Concurrent scrapes read
+atomic counters independently, so reconcile totals after traffic stops.
+
 #### prometheus_metrics
 
 *syntax:* `prometheus_metrics;`
@@ -122,7 +137,6 @@ Current implementation has these limitations:
 - **Connection Metrics**: Active connections, accepted, handled
 - **Variable Surface Expansion**: add `$prometheus_active_connections` once the module has real connection-lifecycle bookkeeping rather than scrape-only counters
 - **Upstream Metrics**: Upstream response times, failures
-- **Custom Labels**: Add labels from nginx variables
 - **Configurable Buckets**: Custom histogram bucket boundaries
 
 ### References

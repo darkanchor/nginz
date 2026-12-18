@@ -4,12 +4,27 @@ Fixed-window rate limiting with backward-compatible per-IP defaults and optional
 
 ### Directives
 
+#### ratelimit_window
+
+Set a fixed window with an integer and `s`, `m` or `h`, from `1s` through
+`24h`. With `ratelimit_rate 60; ratelimit_window 1m;` the key can spend 60
+units per minute, plus any burst. Both spellings of the rate specify the
+budget per window. Boundaries align with Unix time. A 429 response includes
+`Retry-After` in whole seconds until the next reset or available slot.
+
+The 1,024 shared slots compare the exact scope, key source, key bytes and
+window. Existing budgets survive graceful reload. Keys over 256 bytes
+return 400. An oversized scope fails configuration. A full table denies
+new keys until an entry expires.
+
+Each slot stores up to 256 bytes of scope and 256 bytes of key in a 2 MiB shared zone.
+
 #### ratelimit_rate
 
 *syntax:* `ratelimit_rate <N>r/s;` or `ratelimit_rate <N>;`
 *context:* `location`
 
-Enable rate limiting and set the rate limit in requests per second.
+Enable rate limiting and set the budget per window.
 
 #### ratelimit_burst
 
@@ -128,7 +143,7 @@ http {
 
 - Rate limiting is per client IP address by default
 - `ratelimit_key`, `ratelimit_cost`, and `ratelimit_skip` let the module consume request-local signals from nginx variables
-- Uses a 1-second fixed window algorithm
+- Uses fixed windows with a one-second default
 - Returns HTTP 429 (Too Many Requests) when limit exceeded
 - Runs in the access phase so earlier access modules can publish signals first
 - Rate state is stored in nginx shared memory, so the same budget is enforced across workers
@@ -139,7 +154,7 @@ http {
 ### Algorithm
 
 The module uses a simple fixed window counter:
-- Each IP gets a counter that resets every second
+- Each key gets a counter that resets at a window boundary
 - Requests are allowed if `count < rate + burst`
 - When the window expires, the counter resets to 0
 
@@ -169,4 +184,4 @@ Because `ratelimit` now runs in the ACCESS phase, it only sees signals from modu
 
 ### Engineering Audit Verdict (2026-07-12)
 
-**Verdict: S1 CAPACITY/TELEMETRY/RELOAD FIXED; IDENTITY HARDENING OPEN.** At 1,024 simultaneous live windows, a new key is denied rather than evicting another client's enforcement state; expired entries remain reusable. Shared metrics expose occupied entries, rejected new buckets, and safe reclamation. The focused 15-case two-worker suite fills all 1,024 live buckets, proves the 1,025th is rejected, and preserves its counters across graceful reload. Collision-resolving key identity beyond the current 64-bit hash remains hardening work.
+**Verdict: S1 CAPACITY/TELEMETRY/RELOAD FIXED; IDENTITY HARDENING COMPLETED IN F07.** At 1,024 simultaneous live windows, a new key is denied rather than evicting another client's enforcement state; expired entries remain reusable. Shared metrics expose occupied entries, rejected new buckets, and safe reclamation. The focused 15-case two-worker suite fills all 1,024 live buckets, proves the 1,025th is rejected, and preserves its counters across graceful reload. F07 adds exact collision resolution and a configurable window.

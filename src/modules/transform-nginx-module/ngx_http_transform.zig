@@ -1,5 +1,6 @@
 const std = @import("std");
 const ngx = @import("ngx");
+const projection = @import("projection.zig");
 
 const buf = ngx.buf;
 const core = ngx.core;
@@ -32,6 +33,7 @@ const transform_loc_conf = extern struct {
     enabled: ngx_flag_t,
     response_path: ngx_str_t, // JSON path like "$.data.items"
     response_max_size: usize,
+    fields: ?*projection.Field,
 };
 
 // Request context for buffering response
@@ -179,6 +181,7 @@ fn appendInputBuffer(ctx: [*c]transform_ctx, b: [*c]ngx_buf_t, max_size: usize, 
 fn sendEmptyLastBuffer(r: [*c]ngx_http_request_t) ngx_int_t {
     const out_buf = core.castPtr(ngx_buf_t, core.ngx_pcalloc(r.*.pool, @sizeOf(ngx_buf_t))) orelse return NGX_ERROR;
     out_buf.*.flags.last_buf = (r == r.*.main);
+    out_buf.*.flags.sync = (r != r.*.main);
     out_buf.*.flags.last_in_chain = true;
     var out_chain = ngx_chain_t{ .buf = out_buf, .next = null };
     if (ngx_http_transform_next_body_filter) |next| return next(r, &out_chain);
@@ -189,11 +192,6 @@ fn sendEmptyLastBuffer(r: [*c]ngx_http_request_t) ngx_int_t {
 var ngx_http_transform_next_body_filter: http.ngx_http_output_body_filter_pt = null;
 
 export fn ngx_http_transform_body_filter(r: [*c]ngx_http_request_t, in: [*c]ngx_chain_t) callconv(.c) ngx_int_t {
-    if (r != r.*.main) {
-        if (ngx_http_transform_next_body_filter) |next| return next(r, in);
-        return NGX_OK;
-    }
-
     const lccf = core.castPtr(
         transform_loc_conf,
         conf.ngx_http_get_module_loc_conf(r, &ngx_http_transform_filter_module),
@@ -202,24 +200,14 @@ export fn ngx_http_transform_body_filter(r: [*c]ngx_http_request_t, in: [*c]ngx_
         return NGX_OK;
     };
 
-    // Skip if not enabled or no path configured
-    if (lccf.*.enabled != 1 or lccf.*.response_path.len == 0) {
+    if (in == null or !applies(r, lccf)) {
         if (ngx_http_transform_next_body_filter) |next| return next(r, in);
         return NGX_OK;
     }
 
-    // Skip non-JSON responses
-    if (!isJsonContentType(r.*.headers_out.content_type)) {
-        if (ngx_http_transform_next_body_filter) |next| return next(r, in);
-        return NGX_OK;
-    }
-
-    const ctx = http.ngz_http_get_module_ctx(transform_ctx, r, &ngx_http_transform_filter_module) catch {
-        if (ngx_http_transform_next_body_filter) |next| return next(r, in);
-        return NGX_OK;
-    };
-
+    const ctx = http.ngz_http_get_module_ctx(transform_ctx, r, &ngx_http_transform_filter_module) catch return NGX_ERROR;
     if (ctx.*.done == 1) {
+        if (lccf.*.fields != null) return NGX_ERROR;
         if (ngx_http_transform_next_body_filter) |next| return next(r, in);
         return NGX_OK;
     }
@@ -230,7 +218,7 @@ export fn ngx_http_transform_body_filter(r: [*c]ngx_http_request_t, in: [*c]ngx_
         while (rejected_chain != null) : (rejected_chain = rejected_chain.*.next) {
             if (rejected_chain.*.buf == null) continue;
             const b = rejected_chain.*.buf;
-            if (b.*.flags.last_buf) rejected_last = true;
+            if (b.*.flags.last_buf or (r != r.*.main and b.*.flags.last_in_chain)) rejected_last = true;
             consumeBuffer(b);
         }
         if (!rejected_last) return NGX_OK;
@@ -252,7 +240,7 @@ export fn ngx_http_transform_body_filter(r: [*c]ngx_http_request_t, in: [*c]ngx_
         }
 
         if (b.*.flags.flush) ctx.*.saw_flush = 1;
-        if (b.*.flags.last_buf) {
+        if (b.*.flags.last_buf or (r != r.*.main and b.*.flags.last_in_chain)) {
             is_last = true;
         }
         consumeBuffer(b);
@@ -265,12 +253,13 @@ export fn ngx_http_transform_body_filter(r: [*c]ngx_http_request_t, in: [*c]ngx_
 
     ctx.*.done = 1;
 
-    // Transform the buffered content
-    const path = core.slicify(u8, lccf.*.response_path.data, lccf.*.response_path.len);
     const buffered = ngx_str_t{ .data = ctx.*.buffer, .len = ctx.*.buffer_len };
-
-    // Try to extract the JSON path
-    const output = extractJsonPath(buffered, path, r.*.pool) orelse buffered;
+    // Headers are already committed. A failed projection returns an empty
+    // object, never a partial projection or the original upstream document.
+    const output = if (lccf.*.fields != null)
+        projection.project(r.*.pool, buffered, lccf.*.fields, lccf.*.response_max_size) orelse ngx_string("{}")
+    else
+        extractJsonPath(buffered, ngx.string.make_slice(lccf.*.response_path), r.*.pool) orelse buffered;
 
     // Create new buffer with content
     const out_buf = core.castPtr(ngx_buf_t, core.ngx_pcalloc(r.*.pool, @sizeOf(ngx_buf_t))) orelse return NGX_ERROR;
@@ -295,12 +284,12 @@ export fn ngx_http_transform_body_filter(r: [*c]ngx_http_request_t, in: [*c]ngx_
 // Header filter - clear content length since we'll change it
 var ngx_http_transform_next_header_filter: http.ngx_http_output_header_filter_pt = null;
 
-export fn ngx_http_transform_header_filter(r: [*c]ngx_http_request_t) callconv(.c) ngx_int_t {
-    if (r != r.*.main) {
-        if (ngx_http_transform_next_header_filter) |next| return next(r);
-        return NGX_OK;
-    }
+fn applies(r: [*c]ngx_http_request_t, loc: [*c]transform_loc_conf) bool {
+    if (loc.*.fields != null) return true;
+    return r == r.*.main and loc.*.response_path.len > 0 and isJsonContentType(r.*.headers_out.content_type);
+}
 
+export fn ngx_http_transform_header_filter(r: [*c]ngx_http_request_t) callconv(.c) ngx_int_t {
     const lccf = core.castPtr(
         transform_loc_conf,
         conf.ngx_http_get_module_loc_conf(r, &ngx_http_transform_filter_module),
@@ -309,25 +298,27 @@ export fn ngx_http_transform_header_filter(r: [*c]ngx_http_request_t) callconv(.
         return NGX_OK;
     };
 
-    // If transform is enabled, clear content-length (we'll set it after transform)
-    if (lccf.*.enabled == 1 and lccf.*.response_path.len > 0 and isJsonContentType(r.*.headers_out.content_type)) {
+    if (applies(r, lccf)) {
         const ctx = http.ngz_http_get_module_ctx(transform_ctx, r, &ngx_http_transform_filter_module) catch return NGX_ERROR;
-        if (r.*.headers_out.content_length_n < 0 or
-            r.*.headers_out.content_length_n > @as(core.off_t, @intCast(lccf.*.response_max_size)))
-        {
+        const length = r.*.headers_out.content_length_n;
+        const projecting = lccf.*.fields != null;
+        const encoded = r.*.headers_out.content_encoding;
+        const invalid = projecting and (!isJsonContentType(r.*.headers_out.content_type) or
+            (encoded != null and encoded.*.hash != 0) or lccf.*.response_max_size < 2);
+        http.ngx_http_clear_content_length(r);
+        if (projecting) {
+            http.ngx_http_clear_accept_ranges(r);
+            http.ngx_http_clear_etag(r);
+            http.ngx_http_clear_last_modified(r);
+        }
+        if (invalid or length < 0 or @as(usize, @intCast(length)) > lccf.*.response_max_size) {
             ctx.*.rejected = 1;
             r.*.headers_out.status = http.NGX_HTTP_BAD_GATEWAY;
             r.*.headers_out.status_line = ngx_str_t{ .len = 0, .data = null };
             r.*.headers_out.content_length_n = 0;
-            if (r.*.headers_out.content_length != null) {
-                r.*.headers_out.content_length.*.hash = 0;
-                r.*.headers_out.content_length = null;
-            }
-        } else {
-            r.*.headers_out.content_length_n = -1;
-            if (r.*.headers_out.content_length != null) {
-                r.*.headers_out.content_length.*.hash = 0;
-                r.*.headers_out.content_length = null;
+            if (projecting and encoded != null) {
+                encoded.*.hash = 0;
+                r.*.headers_out.content_encoding = null;
             }
         }
     }
@@ -355,8 +346,11 @@ fn merge_loc_conf(
     const prev = core.castPtr(transform_loc_conf, parent) orelse return conf.NGX_CONF_OK;
     const c = core.castPtr(transform_loc_conf, child) orelse return conf.NGX_CONF_OK;
 
-    if (c.*.enabled == 0) c.*.enabled = prev.*.enabled;
-    if (c.*.response_path.len == 0) c.*.response_path = prev.*.response_path;
+    if (c.*.enabled == 0) {
+        c.*.enabled = prev.*.enabled;
+        c.*.response_path = prev.*.response_path;
+        c.*.fields = prev.*.fields;
+    }
     if (c.*.response_max_size == conf.NGX_CONF_UNSET_SIZE) {
         c.*.response_max_size = if (prev.*.response_max_size == conf.NGX_CONF_UNSET_SIZE)
             DEFAULT_RESPONSE_MAX_SIZE
@@ -374,6 +368,7 @@ fn ngx_conf_set_transform(
 ) callconv(.c) [*c]u8 {
     _ = cmd;
     if (core.castPtr(transform_loc_conf, loc)) |lccf| {
+        if (lccf.*.fields != null) return @constCast("cannot mix transform_response and transform_field");
         lccf.*.enabled = 1;
         // Get the path argument
         var i: ngx_uint_t = 1;
@@ -382,6 +377,14 @@ fn ngx_conf_set_transform(
         }
     }
     return conf.NGX_CONF_OK;
+}
+
+fn setTransformField(cf: [*c]ngx_conf_t, cmd: [*c]ngx_command_t, loc: ?*anyopaque) callconv(.c) [*c]u8 {
+    _ = cmd;
+    const c = core.castPtr(transform_loc_conf, loc) orelse return conf.NGX_CONF_ERROR;
+    if (c.*.enabled == 1 and c.*.fields == null) return @constCast("cannot mix transform_response and transform_field");
+    c.*.enabled = 1;
+    return projection.add(cf, &c.*.fields);
 }
 
 fn postconfiguration(cf: [*c]ngx_conf_t) callconv(.c) ngx_int_t {
@@ -418,6 +421,14 @@ export const ngx_http_transform_commands = [_]ngx_command_t{
         .post = null,
     },
     ngx_command_t{
+        .name = ngx_string("transform_field"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE2,
+        .set = setTransformField,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = 0,
+        .post = null,
+    },
+    ngx_command_t{
         .name = ngx_string("transform_response_max_size"),
         .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
         .set = conf.ngx_conf_set_size_slot,
@@ -433,7 +444,24 @@ export var ngx_http_transform_filter_module = ngx.module.make_module(
     @constCast(&ngx_http_transform_filter_module_ctx),
 );
 
-// Tests
-const expectEqual = std.testing.expectEqual;
+test "projection preserves numeric tokens and checks the final encoded length" {
+    const log = core.ngx_log_init(core.c_str(""), core.c_str(""));
+    const pool = core.ngx_create_pool(4096, log);
+    defer core.ngx_destroy_pool(pool);
 
-test "transform module" {}
+    var segment = projection.Segment{ .key = @constCast("data") };
+    var field = projection.Field{
+        .name = ngx_string("item"),
+        .path = &segment,
+        .next = null,
+    };
+    const source = ngx_string(
+        \\{"private":1,"data":[9007199254740993,1.000e-2,{"key":"a\nb"}]}
+    );
+    const expected =
+        \\{"item":[9007199254740993,1.000e-2,{"key":"a\nb"}]}
+    ;
+    const result = projection.project(pool, source, &field, expected.len) orelse return error.MissingProjection;
+    try std.testing.expectEqualStrings(expected, ngx.string.make_slice(result));
+    try std.testing.expect(projection.project(pool, source, &field, expected.len - 1) == null);
+}

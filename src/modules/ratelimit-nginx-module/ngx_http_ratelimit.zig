@@ -30,7 +30,8 @@ extern var ngx_http_core_module: ngx_module_t;
 // Location configuration
 const ratelimit_loc_conf = extern struct {
     enabled: ngx_flag_t,
-    rate: ngx_uint_t, // requests per second
+    rate: ngx_uint_t, // requests per window
+    window: u32,
     rate_set: ngx_flag_t,
     burst: ngx_uint_t, // extra requests allowed
     burst_set: ngx_flag_t,
@@ -43,14 +44,36 @@ const ratelimit_loc_conf = extern struct {
     bucket_scope: ngx_str_t,
 };
 
-const RATELIMIT_ZONE_SIZE: usize = 128 * 1024;
+const RATELIMIT_ZONE_SIZE: usize = 2 * 1024 * 1024;
+const MAX_KEY = 256;
+const MAX_SCOPE = 256;
 
-// Shared cross-worker rate limit entry
+// Only the request-local lookup borrows slices. The shared table owns
+// every byte used for equality, including the distinction between a
+// variable value and fallback IP text.
+const Identity = struct {
+    hash: u64,
+    scope: []const u8,
+    key: []const u8,
+    variable: bool,
+    window: u32,
+};
+
 const RateLimitEntry = extern struct {
     key_hash: u64,
     count: u64,
-    window_start: i64, // timestamp in seconds
-    last_used: i64,
+    expires: i64,
+    window: u32,
+    scope_len: u16,
+    key_len: u16,
+    variable: bool,
+    scope: [MAX_SCOPE]u8,
+    key: [MAX_KEY]u8,
+
+    fn matches(entry: *const RateLimitEntry, id: Identity) bool {
+        return entry.key_hash == id.hash and entry.window == id.window and entry.variable == id.variable and
+            std.mem.eql(u8, entry.scope[0..entry.scope_len], id.scope) and std.mem.eql(u8, entry.key[0..entry.key_len], id.key);
+    }
 };
 
 const MAX_ENTRIES = 1024;
@@ -149,79 +172,55 @@ fn ngx_http_ratelimit_zone_init(zone: [*c]core.ngx_shm_zone_t, data: ?*anyopaque
     return NGX_OK;
 }
 
-fn getOrCreateEntry(store: *ratelimit_store, key_hash: u64, current_time: i64) ?*RateLimitEntry {
-    var empty_entry: ?*RateLimitEntry = null;
-    var reusable_entry: ?*RateLimitEntry = null;
-
+// Caller holds the zone mutex. Return zero for an admission or the
+// number of whole seconds until a denied request can try again.
+fn checkRateLimit(store: *ratelimit_store, id: Identity, now: i64, limit: u64, cost: u64) u64 {
+    var slot: ?*RateLimitEntry = null;
+    var earliest: i64 = std.math.maxInt(i64);
     for (&store.entries) |*entry| {
         if (entry.key_hash == 0) {
-            if (empty_entry == null) empty_entry = entry;
-            continue;
+            if (slot == null) slot = entry;
+            break;
         }
-        if (entry.key_hash == key_hash) return entry;
-        if (entry.window_start < current_time and reusable_entry == null) reusable_entry = entry;
+        if (entry.matches(id)) {
+            slot = entry;
+            break;
+        }
+        if (entry.expires <= now and slot == null) slot = entry;
+        earliest = @min(earliest, entry.expires);
     }
-
-    // Never evict a live window: that resets another client's enforcement
-    // budget.  Saturation is conservatively denied until an entry expires.
-    const entry = empty_entry orelse reusable_entry orelse {
+    const entry = slot orelse {
         store.capacity_rejected += 1;
-        return null;
+        return @intCast(earliest - now);
     };
-    if (entry.key_hash == 0) store.entry_count += 1;
-    if (entry.key_hash != 0) store.reclaimed_entries += 1;
-    entry.* = .{
-        .key_hash = key_hash,
-        .count = 0,
-        .window_start = current_time,
-        .last_used = current_time,
-    };
-    return entry;
-}
-
-// Check rate limit and return true if allowed
-fn checkRateLimit(store: *ratelimit_store, key_hash: u64, rate: ngx_uint_t, burst: ngx_uint_t, cost: ngx_uint_t) bool {
-    const current_time = getCurrentTimeSec();
-    const entry = getOrCreateEntry(store, key_hash, current_time) orelse return false;
-
-    // Check if window has expired (1 second window)
-    if (current_time > entry.window_start) {
-        // Reset for new window
-        entry.window_start = current_time;
+    if (entry.key_hash == 0 or entry.expires <= now) {
+        if (entry.key_hash == 0) {
+            store.entry_count += 1;
+        } else if (!entry.matches(id)) store.reclaimed_entries += 1;
+        entry.key_hash = id.hash;
+        entry.variable = id.variable;
+        entry.window = id.window;
+        entry.scope_len = @intCast(id.scope.len);
+        entry.key_len = @intCast(id.key.len);
+        @memcpy(entry.scope[0..id.scope.len], id.scope);
+        @memcpy(entry.key[0..id.key.len], id.key);
+        entry.expires = now - @mod(now, @as(i64, id.window)) + id.window;
         entry.count = 0;
     }
-
-    entry.last_used = current_time;
-
-    // Check if under limit (rate + burst)
-    const limit: u64 = @as(u64, rate) + @as(u64, burst);
-    if (cost == 0) return true;
-    const next = entry.count +| @as(u64, cost);
-    if (next <= limit) {
-        entry.count = next;
-        return true;
-    }
-
-    return false;
+    if (cost > limit -| entry.count or entry.count > limit) return @intCast(entry.expires - now);
+    entry.count += cost;
+    return 0;
 }
 
-// Get remaining requests in current window
-fn getRemainingRequests(store: *ratelimit_store, key_hash: u64, rate: ngx_uint_t, burst: ngx_uint_t) u32 {
-    const current_time = getCurrentTimeSec();
-    const limit = rate + burst;
-
-    for (&store.entries) |*entry| {
-        if (entry.key_hash == key_hash) {
-            if (current_time == entry.window_start) {
-                if (entry.count >= limit) return 0;
-                return @intCast(@as(u64, limit) - entry.count);
-            }
-            return @intCast(limit);
-        }
-    }
-
-    // No entry found, full limit available
-    return limit;
+fn addRetryAfter(r: [*c]ngx_http_request_t, delay: u64) void {
+    const mem = core.castPtr(u8, core.ngx_pnalloc(r.*.pool, 20)) orelse return;
+    const text = std.fmt.bufPrint(mem[0..20], "{d}", .{delay}) catch return;
+    var headers = ngx.list.NList(ngx.hash.ngx_table_elt_t).init0(&r.*.headers_out.headers);
+    const header = headers.append() catch return;
+    header.*.hash = 1;
+    header.*.key = ngx_string("Retry-After");
+    header.*.value = ngx_string(text);
+    header.*.lowcase_key = @constCast("retry-after");
 }
 
 fn initBucketScope(cf: [*c]ngx_conf_t, lccf: *ratelimit_loc_conf) [*c]u8 {
@@ -243,10 +242,11 @@ fn initBucketScope(cf: [*c]ngx_conf_t, lccf: *ratelimit_loc_conf) [*c]u8 {
     else
         "/";
 
-    const buf_len = server_name.len + location_name.len + 2;
+    const buf_len = server_name.len + location_name.len + 24;
     const scope_buf = core.castPtr(u8, core.ngx_pnalloc(cf.*.pool, buf_len)) orelse return conf.NGX_CONF_ERROR;
     const scope_slice = core.slicify(u8, scope_buf, buf_len);
-    const rendered = std.fmt.bufPrint(scope_slice, "{s}|{s}", .{ server_name, location_name }) catch return conf.NGX_CONF_ERROR;
+    const rendered = std.fmt.bufPrint(scope_slice, "{d}:{s}{s}", .{ server_name.len, server_name, location_name }) catch return conf.NGX_CONF_ERROR;
+    if (rendered.len > MAX_SCOPE) return @constCast("rate limit scope exceeds 256 bytes");
     lccf.*.bucket_scope = ngx_str_t{ .data = scope_buf, .len = rendered.len };
     return conf.NGX_CONF_OK;
 }
@@ -536,19 +536,28 @@ fn ngx_http_ratelimit_access_handler(r: [*c]ngx_http_request_t) callconv(.c) ngx
         return NGX_DECLINED;
     }
 
+    if (resolved.key.len > MAX_KEY) return http.NGX_HTTP_BAD_REQUEST;
+    const id = Identity{
+        .hash = bucket_hash,
+        .scope = ngx.string.make_slice(lccf.*.bucket_scope),
+        .key = ngx.string.make_slice(resolved.key),
+        .variable = ngx.string.eql(resolved.source, source_variable),
+        .window = lccf.*.window,
+    };
     const shpool = getRateLimitShpool() orelse return NGX_DECLINED;
     const store = getRateLimitStore() orelse return NGX_DECLINED;
     shm.ngx_shmtx_lock(&shpool.*.mutex);
-    const allowed = checkRateLimit(store, bucket_hash, lccf.*.rate, lccf.*.burst, cost);
+    const delay = checkRateLimit(store, id, getCurrentTimeSec(), lccf.*.rate +| lccf.*.burst, cost);
     shm.ngx_shmtx_unlock(&shpool.*.mutex);
 
-    if (allowed) {
+    if (delay == 0) {
         setCtx(r, decision_allow, resolved.key, resolved.source, cost);
         return NGX_DECLINED; // Request allowed
     }
 
     // Rate limit exceeded - return 429 Too Many Requests
     setCtx(r, decision_deny, resolved.key, resolved.source, cost);
+    addRetryAfter(r, delay);
     return 429;
 }
 
@@ -580,6 +589,7 @@ fn merge_loc_conf(
         c.*.enabled = if (prev.*.enabled == conf.NGX_CONF_UNSET) 0 else prev.*.enabled;
     }
 
+    if (c.*.window == 0) c.*.window = if (prev.*.window == 0) 1 else prev.*.window;
     if (c.*.rate_set == conf.NGX_CONF_UNSET) {
         if (prev.*.rate_set != conf.NGX_CONF_UNSET) {
             c.*.rate = prev.*.rate;
@@ -621,6 +631,27 @@ fn merge_loc_conf(
         return initBucketScope(cf, c);
     }
 
+    return conf.NGX_CONF_OK;
+}
+
+fn setWindow(cf: [*c]ngx_conf_t, _: [*c]ngx_command_t, data: ?*anyopaque) callconv(.c) [*c]u8 {
+    const c = core.castPtr(ratelimit_loc_conf, data) orelse return conf.NGX_CONF_ERROR;
+    if (c.*.window != 0) return @constCast("is duplicate");
+    var i: ngx_uint_t = 1;
+    const arg = ngx.array.ngx_array_next(ngx_str_t, cf.*.args, &i) orelse return conf.NGX_CONF_ERROR;
+    const token = ngx.string.make_slice(arg.*);
+    if (token.len < 2) return @constCast("expected a window from 1s to 24h");
+    const scale: u32 = switch (token[token.len - 1]) {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        else => return @constCast("expected s, m or h"),
+    };
+    const digits = token[0 .. token.len - 1];
+    for (digits) |ch| if (!std.ascii.isDigit(ch)) return @constCast("invalid window");
+    const amount = std.fmt.parseInt(u32, digits, 10) catch return @constCast("invalid window");
+    if (amount == 0 or amount > 86400 / scale) return @constCast("expected a window from 1s to 24h");
+    c.*.window = amount * scale;
     return conf.NGX_CONF_OK;
 }
 
@@ -710,6 +741,14 @@ export const ngx_http_ratelimit_module_ctx = ngx_http_module_t{
 
 export const ngx_http_ratelimit_commands = [_]ngx_command_t{
     ngx_command_t{
+        .name = ngx_string("ratelimit_window"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
+        .set = setWindow,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = 0,
+        .post = null,
+    },
+    ngx_command_t{
         .name = ngx_string("ratelimit_rate"),
         .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
         .set = ngx_conf_set_ratelimit_rate,
@@ -760,17 +799,33 @@ export var ngx_http_ratelimit_module = ngx.module.make_module(
 // Tests
 const expectEqual = std.testing.expectEqual;
 
-test "ratelimit module" {}
+test "exact identity disambiguates equal hashes, keys, scopes and window lengths" {
+    var store = std.mem.zeroes(ratelimit_store);
+    var id = Identity{ .hash = 7, .scope = "a", .key = "key", .variable = false, .window = 10 };
+    try expectEqual(0, checkRateLimit(&store, id, 100, 1, 1));
+    try expectEqual(9, checkRateLimit(&store, id, 101, 1, 1));
+    id.variable = true;
+    try expectEqual(0, checkRateLimit(&store, id, 101, 1, 1));
+    id.key = "other";
+    try expectEqual(0, checkRateLimit(&store, id, 101, 1, 1));
+    id.scope = "b";
+    try expectEqual(0, checkRateLimit(&store, id, 101, 1, 1));
+    id.window = 2;
+    try expectEqual(0, checkRateLimit(&store, id, 101, 1, 1));
+    try expectEqual(0, checkRateLimit(&store, id, 102, 1, 1));
+    try expectEqual(5, store.entry_count);
+}
 
 test "full live table rejects a new key without evicting enforcement state" {
-    var store: ratelimit_store = std.mem.zeroes(ratelimit_store);
-    const now: i64 = 100;
-    for (&store.entries, 0..) |*entry, i| {
-        entry.* = .{ .key_hash = i + 1, .count = 1, .window_start = now, .last_used = now };
+    var store = std.mem.zeroes(ratelimit_store);
+    var id = Identity{ .hash = 1, .scope = "api", .key = "key", .variable = false, .window = 60 };
+    for (1..MAX_ENTRIES + 1) |i| {
+        id.hash = i;
+        try expectEqual(0, checkRateLimit(&store, id, 100, 1, 1));
     }
-    store.entry_count = MAX_ENTRIES;
-    const first_before = store.entries[0];
-    try std.testing.expect(getOrCreateEntry(&store, MAX_ENTRIES + 10, now) == null);
-    try std.testing.expectEqualDeep(first_before, store.entries[0]);
-    try expectEqual(@as(u64, 1), store.capacity_rejected);
+    id.hash += 1;
+    try expectEqual(20, checkRateLimit(&store, id, 100, 1, 1));
+    try expectEqual(1, store.capacity_rejected);
+    id.hash = 1;
+    try expectEqual(19, checkRateLimit(&store, id, 101, 1, 1));
 }

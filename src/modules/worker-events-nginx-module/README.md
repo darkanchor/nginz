@@ -31,7 +31,7 @@ This module should **not** own:
 - `worker_events_ring_size <entries>` configures the ring capacity (default 1024).
 
 **Supported operations:**
-- `GET` / `HEAD` — inspect ring state; supports `?channel=`, `?since=`, `?limit=` query params
+- `GET` / `HEAD` — inspect ring state; supports `?channel=`, `?type=`, `?since=`, `?limit=` query params
 - `POST` — publish one event; body: `{"type":"...", "payload":"..."}` (payload optional, string)
 - Other methods — return `405 Method Not Allowed`
 
@@ -299,6 +299,19 @@ The inspect (`GET`) response exposes:
 - `last_publish_msec` — epoch ms of most recent publish
 - `events[]` — filtered event entries with `generation`, `type`, `payload`
 
+`GET /internal/worker-events?channel=events&type=reload&since=41&limit=2`
+returns the first two retained reload events after generation 41 in that
+channel. The type match is exact and case-sensitive. Filtering precedes
+the limit. An invalid unsigned `since` value returns 400.
+
+`history_gap` is true when at least one generation after the supplied
+cursor has already been overwritten. The check covers the whole zone,
+even when no entries match the filters. With oldest generation 14,
+`since=12` signals a gap and `since=13` is continuous. Omit `since` for
+a snapshot without a gap check. Use `since=0` to check from the beginning.
+On a gap, reload authoritative state before resuming consumption.
+
+
 ### Compatibility and Ordering Constraints
 
 - Any shared-state phase requires explicit multi-worker tests before being considered complete
@@ -404,13 +417,13 @@ Keep the ring debuggable as more native modules publish richer events.
 
 **TODO**
 
-- [ ] Add optional inspect filters for `type=` in addition to the existing channel/since/limit filters.
-- [ ] Expose enough ring metadata to debug missed restore or drain transitions without dumping every payload.
-- [ ] Keep inspect costs bounded; filtering should happen over the retained ring only and should not allocate unbounded scratch memory.
+- [x] Combine `type=` with channel, generation and count filters.
+- [x] Report missing generations with `history_gap`.
+- [x] Bound snapshots by retained entries and render after unlocking the ring.
 
 **Verification scope**
 
-- Add API tests for `type=` filtering alongside existing `channel`, `since`, and `limit` coverage.
+- [Phase 2 tests](../../../tests/worker-events/worker-events-phase2.test.js) cover combined filters, gaps and wraparound.
 - Add multi-worker regression tests proving inspect results remain stable under concurrent publish from several native consumers.
 
 ### Documentation Audit Checklist

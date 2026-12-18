@@ -66,6 +66,7 @@ const redis_loc_conf = extern struct {
     host: ngx_str_t,
     port: ngx_uint_t,
     key: ngx_str_t,
+    key_index: ngx_int_t,
     username: ngx_str_t,
     password: ngx_str_t,
     enabled: ngx_flag_t,
@@ -164,9 +165,9 @@ fn init_upstream_conf(cf: [*c]http.ngx_http_upstream_conf_t) void {
     // 32 KiB bulk values and fragmented reads cannot fill the header buffer.
     cf.*.buffer_size = REDIS_MAX_JSON_SIZE + 16 * 1024;
     cf.*.ssl_verify = 0;
-    cf.*.connect_timeout = 5000;
-    cf.*.send_timeout = 5000;
-    cf.*.read_timeout = 5000;
+    cf.*.connect_timeout = conf.NGX_CONF_UNSET_MSEC;
+    cf.*.send_timeout = conf.NGX_CONF_UNSET_MSEC;
+    cf.*.read_timeout = conf.NGX_CONF_UNSET_MSEC;
     cf.*.module = ngx_string("ngx_http_redis_module");
     cf.*.hide_headers = conf.NGX_CONF_UNSET_PTR;
     cf.*.pass_headers = conf.NGX_CONF_UNSET_PTR;
@@ -178,6 +179,7 @@ fn create_loc_conf(cf: [*c]ngx_conf_t) callconv(.c) ?*anyopaque {
         p.*.enabled = 0;
         p.*.host = ngx.string.ngx_null_str;
         p.*.key = ngx.string.ngx_null_str;
+        p.*.key_index = conf.NGX_CONF_UNSET;
         p.*.command = .get; // Default to GET
         init_upstream_conf(&p.*.ups);
         return p;
@@ -194,7 +196,17 @@ fn merge_loc_conf(
     const c = core.castPtr(redis_loc_conf, child) orelse return conf.NGX_CONF_OK;
 
     if (c.*.host.len == 0) c.*.host = prev.*.host;
-    if (c.*.key.len == 0) c.*.key = prev.*.key;
+    if (c.*.key.data != null and c.*.key_index >= 0) return @constCast("redis_key conflicts with redis_key_variable");
+    if (c.*.key.data == null and c.*.key_index == conf.NGX_CONF_UNSET) {
+        c.*.key = prev.*.key;
+        c.*.key_index = prev.*.key_index;
+    }
+    inline for (.{ "connect_timeout", "send_timeout", "read_timeout" }) |field| {
+        const timeout = &@field(c.*.ups, field);
+        const inherited = @field(prev.*.ups, field);
+        if (timeout.* == conf.NGX_CONF_UNSET_MSEC) timeout.* = if (inherited == conf.NGX_CONF_UNSET_MSEC) 5000 else inherited;
+        if (timeout.* == 0) return @constCast("redis_" ++ field ++ " must be positive");
+    }
     if (c.*.username.len == 0) c.*.username = prev.*.username;
     if (c.*.password.len == 0) c.*.password = prev.*.password;
     if ((c.*.username.len == 0) != (c.*.password.len == 0)) return conf.NGX_CONF_ERROR;
@@ -625,8 +637,33 @@ fn build_hdel_command(key: ngx_str_t, field: ngx_str_t, pool: [*c]ngx_pool_t) !n
     return RedisError.OutOfMemory;
 }
 
-// Get key to query
-fn get_redis_key(r: [*c]ngx_http_request_t, lccf: [*c]redis_loc_conf) ngx_str_t {
+fn set_key_variable(
+    cf: [*c]ngx_conf_t,
+    cmd: [*c]ngx_command_t,
+    loc: ?*anyopaque,
+) callconv(.c) [*c]u8 {
+    _ = cmd;
+    const c = core.castPtr(redis_loc_conf, loc) orelse return conf.NGX_CONF_ERROR;
+    if (c.*.key_index != conf.NGX_CONF_UNSET) return @constCast("is duplicate");
+    var i: ngx_uint_t = 1;
+    const arg = ngx.array.ngx_array_next(ngx_str_t, cf.*.args, &i) orelse return conf.NGX_CONF_ERROR;
+    const key = core.slicify(u8, arg.*.data, arg.*.len);
+    if (key.len < 2 or key[0] != '$') return @constCast("requires a single $variable");
+    for (key[1..]) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_') return @constCast("requires a single $variable");
+    }
+    var name = ngx_str_t{ .len = key.len - 1, .data = arg.*.data + 1 };
+    c.*.key_index = http.ngx_http_get_variable_index(cf, &name);
+    if (c.*.key_index == NGX_ERROR) return conf.NGX_CONF_ERROR;
+    return conf.NGX_CONF_OK;
+}
+
+fn get_redis_key(r: [*c]ngx_http_request_t, lccf: [*c]redis_loc_conf) ?ngx_str_t {
+    if (lccf.*.key_index >= 0) {
+        const v = http.ngx_http_get_flushed_variable(r, @intCast(lccf.*.key_index));
+        if (v == null or v.*.flags.not_found or v.*.flags.len == 0 or v.*.flags.len > 512) return null;
+        return .{ .len = v.*.flags.len, .data = v.*.data };
+    }
     if (lccf.*.key.len > 0) {
         return lccf.*.key;
     }
@@ -1275,9 +1312,9 @@ fn get_request_body(r: [*c]ngx_http_request_t) ngx_str_t {
 // Parse comma-separated keys from query string for MGET
 fn parse_mget_keys(r: [*c]ngx_http_request_t, rctx: [*c]redis_request_ctx) void {
     // Look for ?keys=key1,key2,key3 in args
-    if (r.*.args.len == 0) {
-        // Use URI as single key
-        rctx[0].mget_keys[0] = get_redis_key(r, rctx.*.lccf);
+    if (rctx.*.lccf.*.key_index >= 0 or r.*.args.len == 0) {
+        // Never let a keys argument override a variable-selected key.
+        rctx[0].mget_keys[0] = rctx.*.key;
         rctx.*.mget_count = 1;
         return;
     }
@@ -1296,7 +1333,7 @@ fn parse_mget_keys(r: [*c]ngx_http_request_t, rctx: [*c]redis_request_ctx) void 
 
     if (pos + 5 >= args.len and !std.mem.eql(u8, args[0..@min(5, args.len)], "keys=")) {
         // No keys= found, use URI as single key
-        rctx[0].mget_keys[0] = get_redis_key(r, rctx.*.lccf);
+        rctx[0].mget_keys[0] = rctx.*.key;
         rctx.*.mget_count = 1;
         return;
     }
@@ -1332,7 +1369,7 @@ fn parse_mget_keys(r: [*c]ngx_http_request_t, rctx: [*c]redis_request_ctx) void 
     rctx.*.mget_count = count;
     if (count == 0) {
         // Fallback to URI as single key
-        rctx[0].mget_keys[0] = get_redis_key(r, rctx.*.lccf);
+        rctx[0].mget_keys[0] = rctx.*.key;
         rctx.*.mget_count = 1;
     }
 }
@@ -1418,7 +1455,7 @@ export fn ngx_http_redis_handler(
     if (rctx.*.lccf == core.nullptr(redis_loc_conf)) {
         rctx.*.lccf = lccf;
         rctx.*.command = command;
-        rctx.*.key = get_redis_key(r, lccf);
+        rctx.*.key = if (command == .ping) ngx.string.ngx_null_str else get_redis_key(r, lccf) orelse return http.NGX_HTTP_BAD_REQUEST;
         rctx.*.value = ngx.string.ngx_null_str;
         rctx.*.field = ngx.string.ngx_null_str;
         rctx.*.state = .start;
@@ -1581,6 +1618,38 @@ export const ngx_http_redis_commands = [_]ngx_command_t{
         .set = ngx_conf_set_redis_command,
         .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
         .offset = 0,
+        .post = null,
+    },
+    ngx_command_t{
+        .name = ngx_string("redis_key_variable"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
+        .set = set_key_variable,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = 0,
+        .post = null,
+    },
+    ngx_command_t{
+        .name = ngx_string("redis_connect_timeout"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
+        .set = conf.ngx_conf_set_msec_slot,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = @offsetOf(redis_loc_conf, "ups") + @offsetOf(http.ngx_http_upstream_conf_t, "connect_timeout"),
+        .post = null,
+    },
+    ngx_command_t{
+        .name = ngx_string("redis_send_timeout"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
+        .set = conf.ngx_conf_set_msec_slot,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = @offsetOf(redis_loc_conf, "ups") + @offsetOf(http.ngx_http_upstream_conf_t, "send_timeout"),
+        .post = null,
+    },
+    ngx_command_t{
+        .name = ngx_string("redis_read_timeout"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
+        .set = conf.ngx_conf_set_msec_slot,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = @offsetOf(redis_loc_conf, "ups") + @offsetOf(http.ngx_http_upstream_conf_t, "read_timeout"),
         .post = null,
     },
     conf.ngx_null_command,

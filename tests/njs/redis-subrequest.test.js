@@ -119,16 +119,16 @@ describe("njs redis subrequest", () => {
       expect(res.status).toBe(200);
       const body = await res.json();
       expect(body.value).toBe(1);
-      expect(redisMock.getValue("_redis/incr/fresh")).toBe("1");
+      expect(redisMock.getValue("/_redis/incr/fresh")).toBe("1");
     });
 
     test("increments existing key", async () => {
-      redisMock.setValue("_redis/incr/count", "5");
+      redisMock.setValue("/_redis/incr/count", "5");
       const res = await testFetch(`/njs/redis/incr?key=count`, { method: "POST" });
       expect(res.status).toBe(200);
       const body = await res.json();
       expect(body.value).toBe(6);
-      expect(redisMock.getValue("_redis/incr/count")).toBe("6");
+      expect(redisMock.getValue("/_redis/incr/count")).toBe("6");
     });
   });
 

@@ -8,7 +8,7 @@ Traffic splitting for canary deployments and A/B testing.
 
 ### Features
 
-- **Percentage-Based Routing**: Route N% of traffic to canary upstream
+- Sample requests or keep an existing identity in the same rollout cohort.
 - **Header-Based Routing**: Route based on specific header values (e.g., X-Canary: true)
 - **Priority System**: Header match takes priority over percentage
 - **Variable Export**: `$ngz_canary` variable for use in configs and logs
@@ -21,7 +21,27 @@ Traffic splitting for canary deployments and A/B testing.
 *default:* `0`
 *context:* `location`
 
-Enable canary routing and set percentage of traffic to route to canary. Uses cryptographically secure random number generation.
+Choose the share of keys or requests that should reach the canary. A matching
+header still selects the canary at 0%. At 100% all requests select it.
+
+#### canary_key
+
+*syntax:* `canary_key $variable;`
+*default:* unset
+*context:* `location`
+
+Use a single nginx variable such as `$cookie_account` to assign a stable
+cohort. A nested location inherits the key unless it sets its own. The
+module reads the raw variable bytes and never issues a cookie. For a nonempty
+key, take the first four bytes of SHA-256 as an unsigned big-endian integer
+`h`. The bucket is `floor(h * 100 / 2^32)`. Buckets below the percentage
+select the canary. Raising the percentage preserves earlier assignments,
+even across workers and graceful reloads. A digest error selects stable.
+
+An unset, missing or empty key retains per-request random sampling via
+`getrandom`. Each decision is cached for the request. Use trusted identities
+where possible. A caller who controls a key can influence the rollout.
+Avoid key variables that depend on `$ngz_canary` through a map.
 
 #### canary_header
 
@@ -74,6 +94,7 @@ http {
         # Combined: header override + percentage fallback
         location /app {
             canary_percentage 5;
+            canary_key $cookie_account;
             canary_header X-Beta-Tester yes;
             proxy_pass http://$backend;
         }
@@ -85,7 +106,7 @@ http {
 
 1. **Request arrives** at a location with canary configured
 2. **Header check** (if configured): If the specified header matches, route to canary
-3. **Percentage check** (if configured): Generate random number, route to canary if below threshold
+3. Check the rollout bucket for the configured key or sample the request.
 4. **Variable set**: `$ngz_canary` is set to "1" (canary) or "0" (stable)
 5. **Upstream selection**: Use `map` directive to select upstream based on variable
 
@@ -111,7 +132,6 @@ canary_percentage 50;  # 50/50 split
 
 ### Future Enhancements
 
-- **Cookie-Based Routing**: Route based on cookie values (sticky sessions)
 - **Weighted Upstreams**: Weighted distribution across multiple upstreams
 - **Metrics Export**: Track traffic split for monitoring
 

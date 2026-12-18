@@ -11,11 +11,20 @@ Circuit breaker pattern implementation for nginx to protect backends from cascad
 - **Three States**: Closed (normal), Open (fail-fast), Half-Open (testing)
 - **Configurable Thresholds**: Failure count before opening, successes before closing
 - **Timeout Recovery**: Automatic transition to half-open after timeout
-- **5xx Detection**: Counts 5xx responses as failures
+- Configurable failure status ranges with a 5xx default
 - **State Variable**: Circuit state exposed via `$ngz_circuit_state`
 - **Shared Memory State**: Open, closed, and half-open transitions are coordinated across workers
 
 ### Directives
+
+#### circuit_breaker_failure_statuses
+
+Supply status codes or inclusive ranges separated by spaces, for example
+`circuit_breaker_failure_statuses 429 502-504;`. This replaces the default
+`500-599` list. In this example 429 and 502 through 504 count as failures,
+while 500 resets a closed circuit's failure streak. The same rules apply
+to the single half-open probe. Nested locations inherit the list unless
+they declare their own. Codes must be between 100 and 599.
 
 #### circuit_breaker_threshold
 
@@ -95,13 +104,11 @@ server {
 ### Limitations
 
 - **Location-Based**: Each location has its own circuit state
-- **5xx Only**: Only 5xx status codes are counted as failures
 - **Reload/Restart Reset**: Circuit state is stored in nginx shared memory and resets when the shared zone is recreated
 
 ### Future Enhancements
 
 - **Per-Upstream Circuits**: Independent circuit per upstream server
-- **Custom Failure Criteria**: Configure which status codes count as failures
 - **Metrics Export**: Prometheus-compatible metrics
 
 ### References

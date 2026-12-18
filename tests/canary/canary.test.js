@@ -1,6 +1,9 @@
+import { checkBothWorkers } from "../two-workers.js";
+import { expectInvalidLocation } from "../check-location-config.js";
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import {
   startNginz,
+  reloadNginz,
   stopNginz,
   cleanupRuntime,
   TEST_URL,
@@ -214,6 +217,59 @@ describe("canary module", () => {
         const [first, second] = body.trim().split(",");
         expect(second).toBe(first);
       }
+    });
+  });
+
+  describe("keyed rollouts", () => {
+    function decision(path, key, extra = {}) {
+      const headers = key == null ? {} : { Cookie: `account=${key}` };
+      return fetchClose(`${TEST_URL}/rollout/${path}`, { headers: { ...headers, ...extra } });
+    }
+
+    test("a larger cohort retains every earlier key on both workers across reload", async () => {
+      // Fixed SHA-256 buckets straddle the two rollout thresholds.
+      const cases = [["user-132", 0], ["user-21", 4], ["user-15", 5],
+        ["user-49", 9], ["user-120", 10], ["user-18", 99]];
+      async function verify(draining) {
+        let workers;
+        for (const [key, bucket] of cases) {
+          for (const [path, percentage] of [["start", 5], ["grow", 10]]) {
+            const seen = await checkBothWorkers(
+              () => decision(path, key), bucket < percentage ? "1" : "0", draining);
+            workers ??= seen;
+            expect(seen).toEqual(workers);
+          }
+        }
+        return workers;
+      }
+      const original = await verify();
+      await reloadNginz();
+      await verify(original);
+    });
+
+    test("header priority, percentage boundaries and a child key override", async () => {
+      expect(await (await decision("zero", "user-132")).text()).toBe("0");
+      expect(await (await decision("full", "user-18")).text()).toBe("1");
+      expect(await (await decision("zero", "user-18", { "X-Canary": "YES" })).text()).toBe("1");
+      expect(await (await decision("start", "user-18", { "X-Canary": "no" })).text()).toBe("0");
+      expect(await (await decision("header", "user-18", { "X-Account": "user-21" })).text()).toBe("1");
+    });
+
+    test("missing and empty keys sample per request and cache the decision", async () => {
+      for (const key of [null, ""]) {
+        const results = new Set();
+        for (let i = 0; i < 64; i++) {
+          results.add(await (await decision("sample", key)).text());
+        }
+        expect(results).toEqual(new Set(["0,0", "1,1"]));
+      }
+    });
+
+    test("rejects literals, expressions, recursion and duplicate keys", () => {
+      expectInvalidLocation(MODULE, "canary_key account;", "single $variable");
+      expectInvalidLocation(MODULE, "canary_key $arg_a-$arg_b;", "single $variable");
+      expectInvalidLocation(MODULE, "canary_key $NGZ_CANARY;", "cannot reference");
+      expectInvalidLocation(MODULE, "canary_key $arg_a; canary_key $arg_b;", "duplicate");
     });
   });
 });

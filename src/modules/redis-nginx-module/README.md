@@ -29,6 +29,39 @@ redis_pass 127.0.0.1:6379;
 redis_pass redis.local:6380;
 ```
 
+#### `redis_key_variable`
+
+- **Contexts:** `location`
+- **Default:** unset
+
+`redis_key_variable $arg_key;` selects one nginx variable. A missing or empty
+key or one longer than 512 bytes returns 400 before connecting. PING ignores
+the key. MGET uses this one key even if `?keys=` is present. A child can
+override the inherited key source. Setting both key directives together
+in the same location fails configuration. Use an internal location or a
+trusted map to restrict which keys a caller can reach.
+
+#### `redis_connect_timeout`
+
+- **Contexts:** `location`
+- **Default:** `5s`
+
+Sets a positive nginx timeout for establishing the TCP connection.
+
+#### `redis_send_timeout`
+
+- **Contexts:** `location`
+- **Default:** `5s`
+
+Sets a positive nginx timeout for writing the initial request.
+
+#### `redis_read_timeout`
+
+- **Contexts:** `location`
+- **Default:** `5s`
+
+Sets a positive nginx timeout for successive reads, including the AUTH reply.
+
 #### redis_key
 
 *syntax:* `redis_key <key>;`
@@ -271,7 +304,7 @@ http {
 
 ### Key Derivation
 
-When `redis_key` is not configured, the key is derived from the request URI:
+When neither `redis_key` nor `redis_key_variable` is configured, the key is derived from the request URI:
 - URI `/cache/mykey` → Redis key `cache/mykey`
 - URI `/data` → Redis key `data`
 
@@ -320,8 +353,6 @@ bun test tests/redis/redis.container.test.js
 ### Future Enhancements
 
 - **Authentication**: Redis AUTH and ACL support
-- **Variable Expansion**: Support nginx variables in redis_key
-- **Timeout Configuration**: Configurable connection and read timeouts
 - **Cluster Support**: Redis Cluster mode routing
 
 ### References

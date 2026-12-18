@@ -15,7 +15,10 @@ Enable JSON Schema validation with an inline schema. Only validates POST, PUT, a
 
 - **type**: `string`, `number`, `integer`, `boolean`, `object`, `array`, `null`
 - **required**: Array of required field names for objects
-- **properties**: Nested schema definitions for object properties
+- `properties` defines optional, case-sensitive property schemas. Use `required` to demand their presence.
+- `additionalProperties` accepts a boolean. The default is `true`. With `false`, only keys declared in `properties` are allowed. With no declarations, only an empty object passes.
+- `items` takes one schema object for every array element. Tuple schemas and boolean schemas are unsupported.
+- `minItems` and `maxItems` are inclusive whole-number bounds from 0 through 4294967295. Reversed bounds fail configuration checks.
 - **minLength** / **maxLength**: String length constraints
 - **minimum** / **maximum**: Number value constraints
 
@@ -31,6 +34,12 @@ http {
             proxy_pass http://backend;
         }
 
+        location /api/batch {
+            jsonschema '{"type":"array","minItems":1,"maxItems":100,"items":{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}},"additionalProperties":false}}';
+            jsonschema_body_max_size 64k;
+            proxy_pass http://backend;
+        }
+
         location /api/simple {
             jsonschema '{"type":"object"}';
             echozn '{"status":"ok"}';
@@ -41,12 +50,15 @@ http {
 
 ### Error Response
 
-On validation failure, returns HTTP 400 with JSON body:
+The batch `[{"id":1},{"id":"2"}]` fails with HTTP 400. The `path` field
+uses zero-based indices and a bounded 1024-byte buffer. A missing or
+unexpected property reports its containing object.
 
 ```json
 {
   "error": "validation_failed",
-  "message": "missing required field"
+  "message": "must be an integer",
+  "path": "$[1].id"
 }
 ```
 
@@ -56,9 +68,20 @@ Possible error messages:
 - `missing required field` - Required field not present
 - `string too short` / `string too long` - String length violation
 - `number below minimum` / `number above maximum` - Number range violation
-- `schema too deep` - Schema exceeds maximum recursion depth (100)
+- `too few items` / `too many items` - Array size outside its inclusive bounds
+- `additional property not allowed` - Undeclared field in a closed object
+- `validation visit limit exceeded` - Validation exhausted the request budget
 
 ### Behavior
+
+The module checks both configuration and request bodies as complete UTF-8
+JSON documents, rejecting duplicate keys and trailing data. Child locations
+inherit the parsed schema. The schema depth limit is 100. The validation
+budget is 10,000 visits per request. Each validated value, array entry
+checked only for length, object lookup and member comparison consumes one
+visit. A flat array of integers with an `items` rule can contain up to 9,999
+entries before hitting this bound. A validation budget error returns 400,
+independent of the 413 byte and file-buffer limits.
 
 - GET requests and other methods without body pass through without validation
 - Requests without `Content-Type: application/json` header pass through without validation

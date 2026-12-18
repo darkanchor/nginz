@@ -1,3 +1,4 @@
+import { expectInvalidLocation } from "../check-location-config.js";
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from "bun:test";
 import {
   startNginz,
@@ -46,6 +47,30 @@ describe("circuit-breaker module", () => {
     upstream.reset();
     configureDefaultUpstream();
     await startNginz(`tests/${MODULE}/nginx.conf`, MODULE);
+  });
+
+  test("explicit status list replaces 5xx and still admits only one probe", async () => {
+    let status = 500;
+    upstream.get("/custom", () => ({ status, body: "result" }));
+    const get = () => fetchClose(`${TEST_URL}/custom`);
+    expect((await get()).status).toBe(500);
+    status = 429;
+    expect((await get()).status).toBe(429);
+    expect((await get()).status).toBe(503);
+    await Bun.sleep(600);
+    upstream.clearLog();
+    upstream.setLatency(180);
+    status = 504;
+    const results = await Promise.all(Array.from({ length: 12 }, get));
+    expect(results.filter(r => r.status === 504)).toHaveLength(1);
+    expect(upstream.getRequests()).toHaveLength(1);
+    expect((await get()).status).toBe(503);
+  });
+
+  test("rejects invalid failure status ranges", () => {
+    for (const value of ["99", "600", "5xx", "503-500", "400-499-500"]) {
+      expectInvalidLocation(MODULE, `circuit_breaker_failure_statuses ${value};`, "invalid status");
+    }
   });
 
   describe("closed state", () => {

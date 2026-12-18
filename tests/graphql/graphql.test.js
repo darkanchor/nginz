@@ -324,14 +324,49 @@ describe("graphql module", () => {
       expect(res.status).toBe(200);
     });
 
-    test("rejects fragment syntax that the depth policy cannot safely expand", async () => {
-      const res = await fetchClose(`${TEST_URL}/graphql`, {
+    async function inspect(query, operationName, path = "/graphql-shallow") {
+      const res = await fetchClose(`${TEST_URL}${path}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: "query { user { ...UserFields } } fragment UserFields on User { name }" }),
+        body: JSON.stringify({ query, operationName }),
       });
-      expect(res.status).toBe(400);
-      expect((await res.json()).errors[0].message).toContain("Fragments are unsupported");
+      const body = await res.json();
+      return res.status === 200 ? "ok" : body.errors[0].message;
+    }
+
+    test("selects exactly one operation and checks actual field names", async () => {
+      const document = "query A { __typename __typeName __type: name } query B { x: __type(name: \"T\") { name } }";
+      expect(await inspect(document, "A")).toBe("ok");
+      expect(await inspect(document, "B")).toMatch(/introspection/i);
+      for (const name of [null, undefined, "Unknown", 3]) expect(await inspect(document, name)).toMatch(/operation/i);
+      expect(await inspect("query A {a} query A {b}", "A")).toMatch(/operation/i);
+      expect(await inspect("{a} query A {b}", "A")).toMatch(/operation/i);
+    });
+
+    test("ignores argument objects, variable defaults, comments and directive values", async () => {
+      const query = 'query A($f: Filter = {a: {b: 3}}) { # __schema\n u: user(f: {nested: [{x: "__type"}]}) @skip(if: false) { id } }';
+      expect(await inspect(query)).toBe("ok");
+    });
+
+    test("measures expanded fields including repeated spreads, aliases and inline fragments", async () => {
+      const fragment = " fragment F on User { name id }";
+      expect(await inspect("{ ...F ...F }" + fragment)).toBe("ok");
+      expect(await inspect("{ ...F ...F extra }" + fragment)).toMatch(/field count/i);
+      expect(await inspect("{ a:x b:x c:x d:x e:x }")).toMatch(/field count/i);
+      expect(await inspect("{ user { ... on User { ...F } } }" + fragment)).toBe("ok");
+      expect(await inspect("{ user { ...F } } fragment F on User { profile { id } }")).toMatch(/depth/i);
+      expect(await inspect("{ ... on Query { x: __schema { types } } }")).toMatch(/introspection/i);
+      expect(await inspect("{ ...F } fragment F on Query { __schema { types } }")).toMatch(/introspection/i);
+    });
+
+    test("rejects unknown spreads, cycles, duplicate definitions and expansion beyond the hard bound", async () => {
+      for (const query of ["{ ...Missing }", "{ ...A } fragment A on T { ...B } fragment B on T { ...A }",
+        "{ ...A } fragment A on T { a } fragment A on T { b }"]) {
+        expect(await inspect(query)).not.toBe("ok");
+      }
+      const exponential = "{ ...F0 } " + Array.from({length: 17}, (_, i) =>
+        `fragment F${i} on T { ...F${i+1} ...F${i+1} }`).join(" ") + " fragment F17 on T { a }";
+      expect(await inspect(exponential, null, "/graphql-introspection")).toMatch(/limit/i);
     });
 
     test("rejects query with extra closing brace", async () => {

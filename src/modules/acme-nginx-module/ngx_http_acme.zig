@@ -1760,6 +1760,10 @@ const acme_challenge_entry = extern struct {
 };
 
 const acme_session_entry = extern struct {
+    owner: u64,
+    busy_until: ngx_msec_t,
+    retry_at: ngx_msec_t,
+    resume_after_nonce: u32,
     in_use: ngx_flag_t,
     state: u32,
     current_auth_index: usize,
@@ -1987,6 +1991,36 @@ fn find_session_entry(store: *acme_store, domain: []const u8) ?*acme_session_ent
         }
     }
     return null;
+}
+
+// Sessions live in the shared zone for the cycle, including graceful reloads.
+// Only the owner may commit a step or release it on request-pool cleanup.
+const TriggerClaim = struct {
+    session: *acme_session_entry,
+    pool: [*c]core.ngx_slab_pool_t,
+    owner: u64,
+
+    fn release(data: ?*anyopaque) callconv(.c) void {
+        const claim: *TriggerClaim = @ptrCast(@alignCast(data orelse return));
+        shm.ngx_shmtx_lock(&claim.pool.*.mutex);
+        defer shm.ngx_shmtx_unlock(&claim.pool.*.mutex);
+        if (claim.owner == claim.session.owner) claim.session.busy_until = 0;
+    }
+};
+
+fn trigger_header(r: [*c]ngx_http_request_t, comptime name: []const u8, comptime lower: []const u8, value: []const u8) void {
+    var headers = ngx.list.NList(ngx.hash.ngx_table_elt_t).init0(&r.*.headers_out.headers);
+    const header = headers.append() catch return;
+    header.*.hash = 1;
+    header.*.key = ngx_string(name);
+    header.*.value = ngx_string(value);
+    header.*.lowcase_key = @constCast(lower.ptr);
+}
+
+fn trigger_delay(r: [*c]ngx_http_request_t, seconds: ngx_msec_t) void {
+    const mem = core.castPtr(u8, core.ngx_pnalloc(r.*.pool, 20)) orelse return;
+    const value = std.fmt.bufPrint(mem[0..20], "{d}", .{seconds}) catch return;
+    trigger_header(r, "Retry-After", "retry-after", value);
 }
 
 fn get_or_create_session_entry(store: *acme_store, domain: []const u8) ?*acme_session_entry {
@@ -2384,6 +2418,8 @@ extern var ngx_pagesize: ngx_uint_t;
 
 /// Request context for ACME operations
 const acme_request_context = extern struct {
+    claim: *TriggerClaim,
+    retry_seconds: ngx_msec_t,
     client: ?*anyopaque,
     account_key: ?*anyopaque,
     domain_key: ?*anyopaque,
@@ -2573,6 +2609,10 @@ fn ngx_http_acme_upstream_process_header(r: [*c]ngx_http_request_t) callconv(.c)
                 const name_len = @intFromPtr(r.*.header_name_end) - @intFromPtr(r.*.header_name_start);
                 const value_len = @intFromPtr(r.*.header_end) - @intFromPtr(r.*.header_start);
 
+                if (name_len == 11 and std.ascii.eqlIgnoreCase(core.slicify(u8, r.*.header_name_start, name_len), "Retry-After")) {
+                    const value = core.slicify(u8, r.*.header_start, value_len);
+                    rctx.retry_seconds = @min(3600, std.fmt.parseInt(ngx_msec_t, value, 10) catch 1);
+                }
                 if (name_len == 12) {
                     const name = core.slicify(u8, r.*.header_name_start, name_len);
                     if (std.mem.eql(u8, name, "Replay-Nonce") or std.mem.eql(u8, name, "replay-nonce")) {
@@ -2613,7 +2653,16 @@ fn ngx_http_acme_upstream_process_header(r: [*c]ngx_http_request_t) callconv(.c)
             else
                 &.{};
 
-            const local_response = (if (rctx.status.code >= 400)
+            const transient = rctx.status.code == 429 or rctx.status.code >= 500;
+            if (transient) {
+                rctx.retry_seconds = @max(1, rctx.retry_seconds);
+                trigger_delay(r, rctx.retry_seconds);
+            } else {
+                rctx.retry_seconds = 0;
+            }
+            const local_response = (if (transient)
+                build_acme_status_json(r.*.pool, "retry", "Temporary ACME failure, retry this step")
+            else if (rctx.status.code >= 400)
                 build_acme_upstream_error_json(r.*.pool, @intCast(rctx.status.code), body_slice)
             else
                 challenge_progress_message(r.*.pool, rctx.getClient()) orelse build_acme_status_json(r.*.pool, "started", "ACME step completed, call trigger again to continue")) orelse return NGX_ERROR;
@@ -2700,6 +2749,30 @@ fn ngx_http_acme_upstream_finalize_request(r: [*c]ngx_http_request_t, rc: ngx_in
         return;
     }
 
+    const claim = rctx.claim;
+    const session = claim.session;
+    shm.ngx_shmtx_lock(&claim.pool.*.mutex);
+    if (session.owner != claim.owner) {
+        shm.ngx_shmtx_unlock(&claim.pool.*.mutex);
+        return;
+    }
+    if (rctx.retry_seconds > 0) {
+        defer shm.ngx_shmtx_unlock(&claim.pool.*.mutex);
+        session.retry_at = ngx_current_msec + 1000 * rctx.retry_seconds;
+        // A signed POST consumed its nonce. Fetch another when the CA did
+        // not supply one, then resume this step with the same order URL.
+        if (acme_client.state != .need_directory and acme_client.state != .need_nonce) {
+            if (rctx.response_nonce.len == 0 or !fixed_string_write(&session.current_nonce, &session.current_nonce_len, ngx_str_slice(rctx.response_nonce))) {
+                session.resume_after_nonce = @backingInt(acme_client.state);
+                session.state = @backingInt(AcmeState.need_nonce);
+            }
+        }
+        return;
+    }
+    const resume_after_nonce = session.resume_after_nonce;
+    session.busy_until = ngx_current_msec + 300_000;
+    shm.ngx_shmtx_unlock(&claim.pool.*.mutex);
+
     // Process response based on current state
     const status = rctx.status.code;
     const body: []const u8 = if (rctx.response_body.data != core.nullptr(u8) and rctx.response_body.len > 0)
@@ -2731,7 +2804,11 @@ fn ngx_http_acme_upstream_finalize_request(r: [*c]ngx_http_request_t, rc: ngx_in
         },
         .need_nonce => {
             // Nonce is in header, already processed
-            acme_client.handleNonceResponse();
+            if (resume_after_nonce != 0) {
+                acme_client.state = @fromBackingInt(@intCast(resume_after_nonce));
+            } else {
+                acme_client.handleNonceResponse();
+            }
         },
         .need_account => {
             if (status == 200 or status == 201) {
@@ -2861,21 +2938,11 @@ fn ngx_http_acme_upstream_finalize_request(r: [*c]ngx_http_request_t, rc: ngx_in
         else => {},
     }
 
-    const domain_slice = ngx_str_slice(rctx.domain);
-    const shpool = getAcmeShpool();
-    if (shpool) |sp| shm.ngx_shmtx_lock(&sp.*.mutex);
-    defer if (shpool) |sp| shm.ngx_shmtx_unlock(&sp.*.mutex);
-
-    const store = getAcmeStore() orelse {
-        acme_client.state = .err;
-        acme_client.setDebug("shared store unavailable", .{});
-        return;
-    };
-    const session = get_or_create_session_entry(store, domain_slice) orelse {
-        acme_client.state = .err;
-        acme_client.setDebug("session store full", .{});
-        return;
-    };
+    shm.ngx_shmtx_lock(&claim.pool.*.mutex);
+    defer shm.ngx_shmtx_unlock(&claim.pool.*.mutex);
+    if (session.owner != claim.owner) return;
+    session.resume_after_nonce = 0;
+    session.retry_at = 0;
     save_client_to_session(session, acme_client) catch {
         acme_client.state = .err;
         acme_client.setDebug("session save failed", .{});
@@ -2989,6 +3056,57 @@ export fn ngx_http_acme_trigger_handler(r: [*c]ngx_http_request_t) callconv(.c) 
         return NGX_DECLINED;
     }
 
+    const claim = core.ngz_pcalloc(TriggerClaim, r.*.pool) orelse return http.NGX_HTTP_INTERNAL_SERVER_ERROR;
+    const cleanup = core.ngx_pool_cleanup_add(r.*.pool, 0) orelse return http.NGX_HTTP_INTERNAL_SERVER_ERROR;
+    const domain_slice = ngx_str_slice(scf.*.domain);
+    const sp = getAcmeShpool() orelse return http.NGX_HTTP_SERVICE_UNAVAILABLE;
+    shm.ngx_shmtx_lock(&sp.*.mutex);
+
+    const shared_store = getAcmeStore() orelse {
+        shm.ngx_shmtx_unlock(&sp.*.mutex);
+        return send_acme_status_code_and_finalize(r, http.NGX_HTTP_SERVICE_UNAVAILABLE, "error", "Shared ACME store unavailable");
+    };
+    const session = get_or_create_session_entry(shared_store, domain_slice) orelse {
+        shm.ngx_shmtx_unlock(&sp.*.mutex);
+        return send_acme_status_code_and_finalize(r, http.NGX_HTTP_SERVICE_UNAVAILABLE, "error", "Shared ACME session store full");
+    };
+
+    const now = ngx_current_msec;
+    if (session.busy_until > now or session.retry_at > now) {
+        const state: AcmeState = @fromBackingInt(@intCast(session.state));
+        const busy = session.busy_until > now;
+        const seconds = if (busy) 1 else (session.retry_at - now + 999) / 1000;
+        shm.ngx_shmtx_unlock(&sp.*.mutex);
+        trigger_header(r, "X-ACME-Step", "x-acme-step", acme_state_name(state));
+        trigger_delay(r, seconds);
+        if (busy) return send_acme_status_and_finalize(r, "busy", "This domain already has a step in progress");
+        return send_acme_status_and_finalize(r, "retry", "Waiting to retry this step");
+    }
+
+    const was_initialized = session.*.directory_url_len > 0 or session.*.state != @backingInt(AcmeState.idle);
+    if (!was_initialized) {
+        initialize_session_for_domain(session, mcf, scf.*.domain) catch {
+            shm.ngx_shmtx_unlock(&sp.*.mutex);
+            return send_acme_status_and_finalize(r, "error", "Failed to initialize ACME session");
+        };
+    }
+
+    const previous_token = pool_string_from_slice(r.*.pool, fixed_string_slice(&session.*.authorization_challenge_token, session.*.authorization_challenge_token_len)) orelse ngx_null_str;
+    const client_snapshot = load_client_from_session(r.*.pool, session, mcf.*.directory_url, scf.*.domain) catch {
+        shm.ngx_shmtx_unlock(&sp.*.mutex);
+        return send_acme_status_and_finalize(r, "error", "Failed to restore ACME session");
+    };
+
+    // Recover from a dead worker after five minutes. Never hold the slab
+    // mutex during file I/O, key generation, network I/O or HTTP output.
+    session.owner +%= 1;
+    session.busy_until = now + 300_000;
+    claim.* = .{ .pool = sp, .session = session, .owner = session.owner };
+    cleanup.*.data = claim;
+    cleanup.*.handler = TriggerClaim.release;
+    shm.ngx_shmtx_unlock(&sp.*.mutex);
+
+    trigger_header(r, "X-ACME-Step", "x-acme-step", acme_state_name(client_snapshot.state));
     const storage_ptr = core.ngz_pcalloc(AcmeStorage, r.*.pool) orelse {
         return send_acme_status_and_finalize(r, "error", "Failed to allocate storage");
     };
@@ -3003,35 +3121,6 @@ export fn ngx_http_acme_trigger_handler(r: [*c]ngx_http_request_t) callconv(.c) 
     account_key_ptr.* = load_or_create_account_key(r.*.pool, storage_ptr) catch {
         return send_acme_status_and_finalize(r, "error", "Failed to load account key");
     };
-
-    const domain_slice = ngx_str_slice(scf.*.domain);
-    const shpool = getAcmeShpool();
-    if (shpool) |sp| shm.ngx_shmtx_lock(&sp.*.mutex);
-
-    const shared_store = getAcmeStore() orelse {
-        if (shpool) |sp| shm.ngx_shmtx_unlock(&sp.*.mutex);
-        return send_acme_status_code_and_finalize(r, http.NGX_HTTP_SERVICE_UNAVAILABLE, "error", "Shared ACME store unavailable");
-    };
-    const session = get_or_create_session_entry(shared_store, domain_slice) orelse {
-        if (shpool) |sp| shm.ngx_shmtx_unlock(&sp.*.mutex);
-        return send_acme_status_code_and_finalize(r, http.NGX_HTTP_SERVICE_UNAVAILABLE, "error", "Shared ACME session store full");
-    };
-
-    const was_initialized = session.*.directory_url_len > 0 or session.*.state != @backingInt(AcmeState.idle);
-    if (!was_initialized) {
-        initialize_session_for_domain(session, mcf, scf.*.domain) catch {
-            if (shpool) |sp| shm.ngx_shmtx_unlock(&sp.*.mutex);
-            return send_acme_status_and_finalize(r, "error", "Failed to initialize ACME session");
-        };
-    }
-
-    const previous_token = pool_string_from_slice(r.*.pool, fixed_string_slice(&session.*.authorization_challenge_token, session.*.authorization_challenge_token_len)) orelse ngx_null_str;
-    const client_snapshot = load_client_from_session(r.*.pool, session, mcf.*.directory_url, scf.*.domain) catch {
-        if (shpool) |sp| shm.ngx_shmtx_unlock(&sp.*.mutex);
-        return send_acme_status_and_finalize(r, "error", "Failed to restore ACME session");
-    };
-
-    if (shpool) |sp| shm.ngx_shmtx_unlock(&sp.*.mutex);
 
     if (!was_initialized) {
         return send_acme_status_and_finalize(r, "initialized", "ACME client initialized, call again to start flow");
@@ -3097,6 +3186,8 @@ export fn ngx_http_acme_trigger_handler(r: [*c]ngx_http_request_t) callconv(.c) 
         return send_acme_status_and_finalize(r, "error", "Failed to allocate request context");
     };
     rctx.* = acme_request_context{
+        .claim = claim,
+        .retry_seconds = 0,
         .client = @ptrCast(client),
         .account_key = @ptrCast(account_key_ptr),
         .domain_key = if (domain_key_ptr) |dk| @ptrCast(dk) else null,

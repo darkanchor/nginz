@@ -39,6 +39,8 @@ extern fn SSL_CTX_set_default_verify_paths(ctx: ?*ngx.SSL_CTX) c_int;
 /// callers can therefore use the same system trust policy as other clients.
 pub fn configure_verified_client(cf: [*c]ngx.ngx_conf_t, client_ssl: [*c]ngx_ssl_t) bool {
     if (client_ssl.*.ctx != null) return true;
+    // ngx_ssl_error uses this log even when initialization or CA loading fails.
+    client_ssl.*.log = cf.*.log;
     if (ngx_ssl_create(client_ssl, NGX_SSL_DEFAULT_PROTOCOLS, null) != core.NGX_OK) return false;
 
     if (SSL_CTX_set_default_verify_paths(client_ssl.*.ctx) != 1) {

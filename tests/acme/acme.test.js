@@ -489,6 +489,57 @@ describe("acme module", () => {
     });
   });
 
+  test("coalesces overlapping orders through reload and resumes authorization after a 503", async () => {
+    await restartAcmeEnvironment();
+    const original = acmeMock.handleRequest.bind(acmeMock);
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let orders = 0, authorizations = 0;
+    acmeMock.handleRequest = async req => {
+      const path = new URL(req.url).pathname;
+      if (path === "/new-order") {
+        orders++;
+        await gate;
+      }
+      if (path.startsWith("/authz/") && ++authorizations === 1) {
+        return new Response("temporary", { status: 503, headers: { "Retry-After": "1" } });
+      }
+      return original(req);
+    };
+    async function step() {
+      const res = await fetchClose(`${TEST_URL}/.well-known/acme-trigger`);
+      expect(res.status).toBe(200);
+      const { status } = await res.json();
+      return [status, res.headers.get("x-acme-step"), res.headers.get("retry-after")];
+    }
+
+    expect(await step()).toEqual(["initialized", "need_directory", null]);
+    for (const phase of ["need_directory", "need_nonce", "need_account"]) {
+      expect(await step()).toEqual(["started", phase, null]);
+    }
+    const pending = step();
+    try {
+      for (let i = 0; !orders && i < 150; i++) await Bun.sleep(10);
+      expect(orders).toBe(1);
+      await reloadNginz();
+      const overlap = await Promise.all(Array.from({ length: 12 }, step));
+      for (const result of overlap) expect(result).toEqual(["busy", "need_order", "1"]);
+    } finally {
+      release();
+    }
+    expect(await pending).toEqual(["started", "need_order", null]);
+    expect(await step()).toEqual(["retry", "need_authorization", "1"]);
+    expect(await step()).toEqual(["retry", "need_nonce", "1"]);
+    expect(authorizations).toBe(1);
+    await Bun.sleep(1050);
+    expect(await step()).toEqual(["started", "need_nonce", null]);
+    expect(await step()).toEqual(["started", "need_authorization", null]);
+    const final = await triggerUntil(value => value.status === "complete", { maxSteps: 16 });
+    expect(final.status).toBe("complete");
+    expect(orders).toBe(1);
+    expect(acmeMock.orders.size).toBe(1);
+  }, 20000);
+
   describe("shared session capacity and reload", () => {
     test("rejects the seventeenth domain and preserves all live sessions across graceful reload", async () => {
       await stopNginz();

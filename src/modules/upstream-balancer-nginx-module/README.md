@@ -40,7 +40,7 @@ This module should **not** own:
 - Partial mutation stability is ordering-based, not identity-table-based: if `dynamic-upstreams` preserves unchanged peer relative order and only appends new peers, sticky churn stays bounded to the documented generation change.
 - `upstream_balancer_status` exposes a shared-memory JSON snapshot of sticky decisions, cookie lifecycle counters, and peer-rejection reasons.
 - Hot-path status counters are updated with atomic increments rather than a shared mutex, so enabling `upstream_balancer_status` does not add lock traffic to each sticky request.
-- A future runtime mutator can register a request-pinned peer source through `upstream_balancer_register_peer_source()` without changing the balancer callback contract.
+- Dynamic Upstreams registers a request-pinned peer source through `upstream_balancer_register_peer_source()` without changing the balancer callback contract.
 - Once a sticky-selected peer is chosen, connect/send/receive failures flow through nginx's normal upstream retry and failure-accounting path. The next request sees updated `max_fails` / `fail_timeout` state.
 - `upstream_balancer_sticky_cookie` and `upstream_balancer_sticky_header` are mutually exclusive; a config with both in one upstream block fails at parse time.
 
@@ -322,7 +322,7 @@ This section is the stability contract that `dynamic-upstreams` must preserve.
 
 **Generation boundary**: A configuration reload is a generation boundary. After a reload, `init_upstream` is called again, the peer list is rebuilt, and `eligible_peer_count` may change. Any keys that previously mapped to peer index N may now map to a different peer if the list length or peer ordering changed. **This is acceptable, documented behavior — affinity is not guaranteed across config reloads.**
 
-**Contract for `dynamic-upstreams`**: The balancer now exposes a runtime peer-source boundary. A future control-plane module may register a `PeerSourceVTable` through `upstream_balancer_register_peer_source()`, and the balancer will pin one active peer graph per request and release it when the request finishes. The control plane must still preserve complete peer graphs, stable order within one generation, and clean add/remove semantics across generations.
+**Contract for `dynamic-upstreams`**: The balancer now exposes a runtime peer-source boundary. The managed directive installs the same upstream initialization hook as sticky routing, before nginx adds keepalive. Dynamic Upstreams registers a `PeerSourceVTable` through `upstream_balancer_register_peer_source()`, and the balancer will pin one active peer graph per request and release it when the request finishes. The control plane must still preserve complete peer graphs, stable order within one generation, and clean add/remove semantics across generations.
 
 **Worker consistency**: All nginx workers fork from the master after config parsing. The peer list and its order are identical across workers for a given generation. Because the hash is pure (SHA-256 is deterministic, no per-worker state), every worker resolves the same key to the same peer index. This is verified empirically by the multi-worker tests.
 

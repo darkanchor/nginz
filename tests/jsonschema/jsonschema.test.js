@@ -248,7 +248,77 @@ describe("jsonschema module", () => {
     });
   });
 
+  describe("array items and closed objects", () => {
+    function post(path, data, type = "application/json") {
+      return fetchClose(`${TEST_URL}/${path}`, {
+        method: "POST",
+        headers: { "Content-Type": type },
+        body: JSON.stringify(data),
+      });
+    }
+    async function rejected(path, data, message, expectedPath = "$") {
+      const res = await post(path, data);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "validation_failed", message, path: expectedPath });
+    }
+
+    test("accepts exact limits, checks empty arrays and rejects one over", async () => {
+      expect((await post("empty", [])).status).toBe(200);
+      await rejected("empty", [1], "too many items");
+      await rejected("batch", [], "too few items");
+      expect((await post("batch", [{ id: 1 }])).status).toBe(200);
+      expect((await post("batch", [{ id: 1 }, { id: 2, tags: [] }, { id: 3 }])).status).toBe(200);
+      await rejected("batch", Array(4).fill({ id: 2 }), "too many items");
+      expect((await post("batch", [], "text/plain")).status).toBe(200);
+    });
+
+    test("reports zero-based paths through nested properties, arrays and inherited schemas", async () => {
+      await rejected("batch", [{ id: 1 }, { id: 2 }, { id: 1.5 }], "must be an integer", "$[2].id");
+      await rejected("batch", [{ id: 1, tags: ["ok", 7] }], "must be a string", "$[0].tags[1]");
+      await rejected("batch/inherited", [{ id: 1 }, {}], "missing required field", "$[1]");
+    });
+
+    test("closed objects allow only declared keys, matched case-sensitively", async () => {
+      await rejected("batch", [{ ID: 2 }], "missing required field", "$[0]");
+      await rejected("batch", [{ id: 1, ID: 2 }], "additional property not allowed", "$[0]");
+      expect((await post("closed", {})).status).toBe(200);
+      await rejected("closed", { extra: 2 }, "additional property not allowed");
+      expect((await post("open", { id: 1, extra: true })).status).toBe(200);
+      await rejected("open", { id: false, extra: true }, "must be an integer", "$.id");
+    });
+
+    test("bounds validation work independently of body size", async () => {
+      expect((await post("many", Array(9999).fill(0))).status).toBe(200);
+      await rejected("many", Array(10000).fill(0), "validation visit limit exceeded", "$[9999]");
+      expect((await post("many", [1])).status).toBe(200);
+    });
+
+    test("rejects duplicate keys and non-document input", async () => {
+      for (const body of ['[{"id":1,"id":2}]', '[{"id":1}] trailing']) {
+        const res = await fetchClose(`${TEST_URL}/batch`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body,
+        });
+        expect(res.status).toBe(400);
+        expect((await res.json()).message).toBe("invalid JSON");
+      }
+    });
+  });
+
   describe("schema vocabulary validation", () => {
+    test("rejects malformed item schemas, counts, depth and object policies at startup", () => {
+      let deep = {};
+      for (let i = 0; i < 101; i++) deep = { items: deep };
+      for (const schema of [
+        { items: [] }, { items: true }, { items: { properties: { x: { unknown: 1 } } } },
+        { minItems: -1 }, { maxItems: "2" }, { minItems: 0.1 }, { minItems: 3, maxItems: 2 },
+        { additionalProperties: {} }, { items: { additionalProperties: 0 } }, deep,
+      ]) {
+        const result = testSchemaConfig(JSON.stringify(schema));
+        expect(result.stderr).toContain("test failed");
+        expect(result.stderr).toContain("unsupported or malformed vocabulary");
+      }
+    });
+
     test("rejects unsupported schema keywords at configuration time", () => {
       const result = testSchemaConfig('{"type":"string","pattern":"^safe$"}');
       const output = `${result.stderr}${result.stdout}`;

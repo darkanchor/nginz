@@ -14,7 +14,152 @@ The project should **not** branch into a separate Lua story. `build.zig` already
 
 So the roadmap should amplify that direction rather than compete with it.
 
-## Current module base
+## Existing module feature ledger
+
+Opened 2026-12-18 against `ecd76f3`. This is the current feature queue for the 26
+directories in [src/modules](src/modules). The earlier platform plan and the
+[engineering audit](#whole-module-engineering-audit--2026-07-12) remain below.
+Feature rank is independent of audit severity. The [S1 checklist](#remaining-s1-checklist-work-in-order)
+includes the full-suite result for the first batch. Keep the audit's S0/S1
+and performance requirements in force before shipping new features.
+
+The ranking favors gaps that prevent common tasks, then changes that solve
+them with a small, testable addition. A narrowly focused module that already
+does its job can stay small. The review used command tables, handlers,
+module READMEs and existing test cases. S0 and F01–F12 are complete as of 2026-12-18.
+The broader engineering audit and deferred tracks remain separate.
+
+### Managed upstream release blocker
+
+- [x] **S0 · Managed upstream proxying without a sticky policy** (2026-12-18).
+  The bundled nginx 1.30.9 wraps peer initialization with keepalive before
+  postconfiguration. The late managed hook treated keepalive state as
+  round-robin data after a membership PUT. Managed and sticky groups now
+  share the [early hook](src/modules/upstream-balancer-nginx-module/ngx_http_upstream_balancer.zig).
+  [Dynamic upstream tests](tests/dynamic-upstreams/dynamic-upstreams.test.js)
+  confirm both workers proxy the original and replacement backends, keep
+  serving on the same PIDs and retain the replacement on graceful reload.
+  A single-process run also passed without sticky routing.
+
+### First five, in order
+
+- [x] **F01 · Canary — keep a rollout stable for each client** (2026-12-18).
+  [Canary](src/modules/canary-nginx-module/README.md) accepts
+  `canary_key $cookie_account;` or another nginx variable. A matching header
+  still wins. Missing and empty keys keep per-request sampling.
+  [Canary tests](tests/canary/canary.test.js) pin six buckets, cover 0% and
+  100%, and prove 5% to 10% expansion across two workers and graceful reload.
+
+- [x] **F02 · Transform — select several fields safely** (2026-12-18).
+  [Transform](src/modules/transform-nginx-module/README.md) adds repeatable
+  `transform_field name $.path;` rules. A failed projection returns `{}`
+  after headers or an empty 502 for unsupported input headers. Single-path
+  extraction keeps its original fallback. [Transform tests](tests/transform/transform.test.js)
+  cover nested and array values, exact numbers, escaping, missing and invalid
+  data, size limits, unknown length, split buffers, files and SSI subrequests.
+
+- [x] **F03 · JSON Schema — validate collections and closed objects** (2026-12-18).
+  [JSON Schema](src/modules/jsonschema-nginx-module/README.md) checks
+  `items`, `minItems`, `maxItems` and boolean `additionalProperties`.
+  It reports indexed error paths and limits validation to 10,000 visits.
+  [Schema tests](tests/jsonschema/jsonschema.test.js) cover malformed nested
+  rules, item and size boundaries, inherited schemas, the last bad item,
+  visit exhaustion, exact key matching and non-JSON passthrough.
+
+- [x] **F04 · GraphQL — measure the selected operation** (2026-12-18).
+  The [selection parser](src/modules/graphql-nginx-module/selection.zig)
+  follows `operationName`, expands named and inline fragments and counts
+  repeated spreads against `graphql_max_fields`. [Tests](tests/graphql)
+  cover depth, width, aliases, input objects, exact introspection fields,
+  comments, strings, ambiguity, cycles, missing fragments and parser limits.
+
+- [x] **F05 · Prometheus — report latency by route** (2026-12-18).
+  [Route metrics](src/modules/prometheus-nginx-module/README.md) support
+  32 literal labels, with separate shared counters and latency buckets.
+  Global totals stay available. [Two-worker tests](tests/prometheus/routes.test.js)
+  reconcile totals, exclude scrapes and preserve label identity on reload.
+  The duration calculation now uses the request start clock. A local
+  80 ms backend measured 82 ms. Six 10,000-request keepalive runs per
+  configuration on a debug build measured 13,616 requests/s without groups
+  and 13,752 with groups. These are end-to-end rates within run noise.
+  The exporter recorded 120,000 total and 60,000 grouped requests.
+
+### Remaining feature work completed · 2026-12-18
+
+- [x] **F06 · [Circuit breaker](src/modules/circuit-breaker-nginx-module)**
+  accepts failure status codes and ranges. [Tests](tests/circuit-breaker)
+  exercise 429, excluded 5xx responses, unchanged 5xx defaults and one
+  half-open probe across workers.
+- [x] **F07 · [Rate limiting](src/modules/ratelimit-nginx-module)**
+  compares exact key and scope bytes even on hash collisions and separates
+  budgets by window. [Tests](tests/ratelimit) cover 1 s through 24 h,
+  Retry-After, rollover, capacity, key bounds and graceful reload.
+- [x] **F08 · [Cache tags](src/modules/cache-tags-nginx-module) and
+  [purge](src/modules/cache-purge-nginx-module)** share optional tag expiry
+  and bounded slot reclamation. [Tests](tests/cache-purge) check refresh,
+  capacity reuse and cross-worker lists and purge counts. Purging metadata
+  continues to report `physical_cache_invalidated: false`.
+- [x] **F09 · [Consul](src/modules/consul-nginx-module)** supports verified
+  HTTPS for catalog, service and KV reads. [TLS tests](tests/consul/tls.test.js)
+  cover private trust, name mismatch, untrusted and malformed roots and
+  timeout. Dynamic upstream refresh retains its separate transport.
+  The shared TLS wrapper now logs trust setup failures safely, and
+  `nginz -t` propagates the nginx exit code.
+- [x] **F10 · [Redis](src/modules/redis-nginx-module)** supports per-location
+  connect, send and read timeouts and a variable key of 1–512 bytes.
+  [Redis tests](tests/redis) cover URI and literal keys, missing variables,
+  MGET and stalled AUTH. [njs](tests/njs/redis-subrequest.test.js)
+  verifies exactly one increment on the selected key.
+- [x] **F11 · [ACME](src/modules/acme-nginx-module)** reports `X-ACME-Step`
+  and `Retry-After` and coalesces concurrent triggers per domain. The
+  [two-worker mock](tests/acme/acme.test.js) holds one order through a
+  reload and 12 overlapping triggers, then resumes after a 503 without
+  a nonce. [Pebble](tests/acme/acme.container.test.js) verifies HTTP-01.
+- [x] **F12 · [Worker events](src/modules/worker-events-nginx-module)**
+  documents the existing exact `type` filter and reports `history_gap`
+  for an exclusive cursor. [Ring tests](tests/worker-events/worker-events-phase2.test.js)
+  cover combined filters, wrap, empty matches and fully escaped payloads.
+  JSON rendering now runs after releasing the ring lock.
+
+### Modules staying on their existing tracks
+
+| Modules | Reason to defer further feature work |
+|---|---|
+| `healthcheck`, `dynamic-upstreams`, `upstream-balancer` | Active probes, asynchronous Consul refresh, journal restore and sticky selection exist. Verify peer lifetimes under churn and move health probes to event-driven I/O with certificate verification. |
+| `jwt`, `oidc`, `waf`, `nftset` | Multiple key sources, discovery login, rule processing and kernel set policy already have substantial coverage. Keep transport, policy isolation and worker latency work ahead of more protocol variants. |
+| `pgrest`, `wechatpay` | Follow the [pgrest parity plan](src/modules/pgrest-nginx-module/ROADMAP.md) and the payment, XPay and message-push suites. Preserve database and provider contracts. |
+| `requestid`, `echoz`, `hello`, `njs` | Keep ID propagation and diagnostics focused. Hello is a reference module. The built-in QuickJS runtime already supports composition and shared dictionaries. |
+
+### First batch verification · 2026-12-18
+
+- `zig build test` passed. All 156 tests across the five affected suites
+  passed on the final fixtures. The [full integration run](#remaining-s1-checklist-work-in-order)
+  had no failures.
+- Two workers handled 2,400 proxied requests during 120 managed membership
+  replacements. After graceful reload, both new workers served generation
+  120. A separate 2,400 mixed requests checked canary decisions, response
+  projections and indexed validation errors over persistent connections
+  before and after reload.
+- The updated references in `../nginz-website` passed strict module
+  validation, site tests and the production build. All 54 nginx examples
+  passed `nginz -t` with local fixtures. Live checks verified the new
+  example responses through the proxy.
+
+### Closing an entry
+
+Record the implementation commit, date and focused test paths when the batch
+lands. Run `zig build test` and the relevant Bun suites. For shared state,
+apply the [shared-memory checks](#shared-memory-proof-obligations). Update the
+module README, website reference and example together. Verify examples with
+`nginz -t` and check for nginx's explicit success message.
+
+## Original platform plan
+
+The following plan records the original build order. Several items, including
+njs integration and the upstream modules, have since shipped in the tree.
+Use the [feature ledger](#existing-module-feature-ledger) for current priorities.
+
+### Module base at planning time
 
 The existing modules already cover a good foundation:
 
@@ -25,11 +170,11 @@ The existing modules already cover a good foundation:
 
 That means the next modules should focus less on isolated point features and more on **platform-enabling gaps**.
 
-## Priority roadmap
+## Original platform priorities
 
 ### 1. HTTP njs hook module
 
-Highest-priority gap.
+First priority in the original plan.
 
 Goal:
 
@@ -451,8 +596,8 @@ This ordering is deliberate: **robustness first, performance second, feature gap
 | `prometheus` | S2 contention fixed | reload-safe shared zone; mutex-free atomic log-path counters with documented snapshot semantics |
 | `circuit-breaker` | S0/S1 core fixed | saturation fails closed without aliasing; single-probe recovery/reload proof; admission and store-pressure telemetry |
 | `cache-tags` | S1 capacity/reload fixed | bounded rejection counters, full-table listing, and saturated-store graceful-reload proof |
-| `ratelimit` | S1 capacity/reload fixed | live windows never evicted; saturation/reclaim counters and two-worker reload proof; collision identity remains |
-| `graphql` | S1 heuristic fixed | bounded body/temp-file policy plus fail-closed fragments; a real parser/complexity model remains deferred |
+| `ratelimit` | S1 capacity/reload fixed | live windows never evicted; saturation/reclaim counters and two-worker reload proof; exact collision identity completed in F07 |
+| `graphql` | S1 heuristic fixed | bounded body/temp-file policy plus bounded fragment expansion and field budgets in F04 |
 | `jsonschema` | S1 semantics fixed | unsupported vocabulary rejects config; bounded body/temp-file and exact JSON media policy added |
 | `echoz` | S0 fixed | lifetime-ordered null checks plus worker-survival regression |
 | `worker-events` | S0/S1 fixed | cycle registry, named native bindings, acknowledged append/overwrite/failure results, and two-worker full-ring reload proof |
@@ -530,7 +675,9 @@ No SHM module is considered complete until its README/tests answer all of these:
 - [x] Add WeChat Pay request/upstream body bounds, including chunked framing and explicit 413/502 behavior.
 - [x] Add applicable TLS negative matrices: live private-CA trust, untrusted CA, hostname mismatch, and malformed trust material. Certificate lifetime remains enforced by the verified OpenSSL path.
 - [x] Finish bounded framing for Consul/Redis/pgrest and enforce a strict 10 ms per-receive nftset Netlink worker budget.
-- [ ] Run the mandatory final `bun test` suite only after every focused S1 proof is green.
+- [x] Run the final `bun test` suite after the focused checks. On 2026-12-18,
+  1,649 tests passed across 63 files with no failures. The opt-in WeChat
+  notification timing comparison was skipped (`WECHAT_NOTIFY_BENCHMARK`).
 
 After S0 is green:
 

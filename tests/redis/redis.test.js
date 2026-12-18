@@ -1,3 +1,4 @@
+import { expectInvalidLocation } from "../check-location-config.js";
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import {
   ensureBuild,
@@ -764,5 +765,44 @@ describe("Regular endpoints still work", () => {
     expect(res.status).toBe(200);
     const text = await res.text();
     expect(text.trim()).toBe("Hello World");
+  });
+});
+
+describe("variable keys and upstream deadlines", () => {
+  test("checks the byte limit and resolves inherited keys once for MGET", async () => {
+    for (const suffix of ["", "?key=", "?key=" + "x".repeat(513)]) {
+      expect((await fetchClose(TEST_URL + "/variable" + suffix)).status).toBe(400);
+    }
+    const key = "k".repeat(512);
+    redisMock.setValue(key, "boundary");
+    expect(await (await fetchClose(TEST_URL + "/variable?key=" + key)).json()).toEqual({ value: "boundary" });
+    const res = await fetchClose(TEST_URL + "/variable/mget?key=test-key&keys=get/mykey");
+    expect((await res.json()).values).toEqual(["test-value"]);
+  });
+
+  test("a stalled AUTH times out before any mutation is sent", async () => {
+    let bytes = "";
+    const listener = Bun.listen({
+      hostname: "127.0.0.1", port: 16381,
+      socket: { data(_, chunk) { bytes += chunk.toString(); } },
+    });
+    try {
+      const res = await fetchClose(TEST_URL + "/variable/stall?key=counter", {
+        method: "POST", signal: AbortSignal.timeout(2000),
+      });
+      expect(res.status).toBe(504);
+      expect(bytes).toContain("AUTH");
+      expect(bytes).not.toContain("INCR");
+    } finally {
+      listener.stop(true);
+    }
+  });
+
+  test("rejects incompatible key sources and invalid deadlines", () => {
+    expectInvalidLocation("redis", "redis_key a; redis_key_variable $uri;", "conflicts");
+    expectInvalidLocation("redis", "redis_key_variable literal;", "single $variable");
+    for (const phase of ["connect", "send", "read"]) {
+      expectInvalidLocation("redis", `redis_${phase}_timeout 0;`, "must be positive");
+    }
   });
 });

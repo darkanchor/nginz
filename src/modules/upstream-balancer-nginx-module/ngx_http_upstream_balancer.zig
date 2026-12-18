@@ -281,10 +281,19 @@ fn install_init_upstream_hook(cf: [*c]ngx_conf_t) bool {
         ngx_http_upstream_srv_conf_t,
         conf.ngx_http_conf_get_module_srv_conf(cf, &ngx_http_upstream_module),
     ) orelse return false;
+    return upstream_balancer_install_hook(uscf) == core.NGX_OK;
+}
+
+// Both managed and sticky groups must install this during directive parsing.
+// nginx wraps peer.init with keepalive during init_main_conf. Installing a
+// peer wrapper in postconfiguration would see keepalive data in place of rrp.
+export fn upstream_balancer_install_hook(
+    uscf: [*c]ngx_http_upstream_srv_conf_t,
+) callconv(.c) ngx_int_t {
     const bcf = core.castPtr(
         BalancerSrvConf,
         conf.ngx_http_conf_upstream_srv_conf(uscf, &ngx_http_upstream_balancer_module),
-    ) orelse return false;
+    ) orelse return core.NGX_ERROR;
 
     if (bcf.*.original_init_upstream == null) {
         bcf.*.original_init_upstream = if (uscf.*.peer.init_upstream) |f|
@@ -293,7 +302,7 @@ fn install_init_upstream_hook(cf: [*c]ngx_conf_t) bool {
             @ptrCast(@constCast(&ngx_http_upstream_init_round_robin));
         uscf.*.peer.init_upstream = upstream_balancer_init_upstream;
     }
-    return true;
+    return core.NGX_OK;
 }
 
 // Build "cookie_<name>" variable name string from pool (no $ prefix for ngx_http_get_variable_index).
@@ -1013,29 +1022,6 @@ export fn upstream_balancer_free_peer(
     releaseDynamicPeerGraph(ctx);
 }
 
-/// Install the init_peer wrapper on an upstream that has no sticky directive.
-/// Called from dynamic-upstreams postconfiguration, after all init_upstream
-/// callbacks have already run and set uscf->peer.init to round-robin's init_peer.
-export fn upstream_balancer_ensure_hook(
-    us: [*c]ngx_http_upstream_srv_conf_t,
-) callconv(.c) ngx_int_t {
-    const bcf = core.castPtr(
-        BalancerSrvConf,
-        conf.ngx_http_conf_upstream_srv_conf(us, &ngx_http_upstream_balancer_module),
-    ) orelse return core.NGX_ERROR;
-
-    // Already installed via a sticky directive — nothing to do
-    if (bcf.*.original_init_peer != null) return core.NGX_OK;
-
-    // init_upstream has already run; us->peer.init is now round-robin's init_peer
-    if (us.*.peer.init == null) return core.NGX_ERROR;
-
-    bcf.*.original_init_peer = @ptrCast(@constCast(us.*.peer.init));
-    bcf.*.upstream_name = us.*.host;
-    us.*.peer.init = upstream_balancer_init_peer;
-    return core.NGX_OK;
-}
-
 export fn upstream_balancer_register_peer_source(
     us: [*c]ngx_http_upstream_srv_conf_t,
     source_ctx: ?*anyopaque,
@@ -1046,6 +1032,8 @@ export fn upstream_balancer_register_peer_source(
         conf.ngx_http_conf_upstream_srv_conf(us, &ngx_http_upstream_balancer_module),
     ) orelse return core.NGX_ERROR;
 
+    // A later directive may have replaced init_upstream and skipped our hook.
+    if (bcf.*.original_init_peer == null) return core.NGX_ERROR;
     bcf.*.peer_source_ctx = source_ctx;
     bcf.*.peer_source_vtable = vtable;
     return core.NGX_OK;

@@ -50,6 +50,7 @@ const circuit_breaker_loc_conf = extern struct {
     success_threshold: ngx_uint_t, // successes in half-open before closing
     timeout_ms: ngx_uint_t, // milliseconds before half-open
     circuit_key: ngx_str_t,
+    failure_statuses: ?*[600]bool,
 };
 
 const SharedCircuitStats = extern struct {
@@ -361,8 +362,11 @@ fn ngx_http_circuit_breaker_log_handler(r: [*c]ngx_http_request_t) callconv(.c) 
         return NGX_OK;
     }
 
-    // Consider 5xx as failures, everything else as success
-    if (status >= 500 and status < 600) {
+    const failed = if (lccf.*.failure_statuses) |codes|
+        status < codes.len and codes[status]
+    else
+        status >= 500 and status < 600;
+    if (failed) {
         recordFailure(stats, lccf.*.failure_threshold);
     } else if (status > 0) {
         recordSuccess(stats, lccf.*.success_threshold);
@@ -513,11 +517,36 @@ fn merge_loc_conf(
         c.*.timeout_ms = prev.*.timeout_ms;
     }
 
+    if (c.*.failure_statuses == null) c.*.failure_statuses = prev.*.failure_statuses;
     if (c.*.circuit_key.len == 0) {
         c.*.circuit_key = prev.*.circuit_key;
     }
 
     return conf.NGX_CONF_OK;
+}
+
+fn parseStatus(token: []const u8) ?usize {
+    if (token.len != 3) return null;
+    for (token) |ch| if (!std.ascii.isDigit(ch)) return null;
+    const code = std.fmt.parseInt(usize, token, 10) catch return null;
+    return if (code >= 100 and code < 600) code else null;
+}
+
+fn setFailureStatuses(cf: [*c]ngx_conf_t, _: [*c]ngx_command_t, loc: ?*anyopaque) callconv(.c) [*c]u8 {
+    const c = core.castPtr(circuit_breaker_loc_conf, loc) orelse return conf.NGX_CONF_ERROR;
+    if (c.*.failure_statuses != null) return @constCast("is duplicate");
+    const codes = core.ngz_pcalloc([600]bool, cf.*.pool) orelse return conf.NGX_CONF_ERROR;
+    var i: ngx_uint_t = 1;
+    while (ngx.array.ngx_array_next(ngx_str_t, cf.*.args, &i)) |arg| {
+        var range = std.mem.splitScalar(u8, ngx.string.make_slice(arg.*), '-');
+        const first = parseStatus(range.first()) orelse return @constCast("invalid status code");
+        const last = if (range.next()) |end| parseStatus(end) orelse return @constCast("invalid status code") else first;
+        if (last < first or range.next() != null) return @constCast("invalid status range");
+        @memset(codes[first .. last + 1], true);
+    }
+    c.*.failure_statuses = codes;
+    c.*.enabled = 1;
+    return initCircuitKey(cf, c);
 }
 
 fn ngx_conf_set_threshold(
@@ -667,6 +696,14 @@ export const ngx_http_circuit_breaker_module_ctx = ngx_http_module_t{
 };
 
 export const ngx_http_circuit_breaker_commands = [_]ngx_command_t{
+    ngx_command_t{
+        .name = ngx_string("circuit_breaker_failure_statuses"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_1MORE,
+        .set = setFailureStatuses,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = 0,
+        .post = null,
+    },
     ngx_command_t{
         .name = ngx_string("circuit_breaker_threshold"),
         .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,

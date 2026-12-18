@@ -37,6 +37,7 @@ extern var ngx_http_core_module: ngx_module_t;
 const graphql_loc_conf = extern struct {
     enabled: ngx_flag_t,
     max_depth: ngx_uint_t,
+    max_fields: ngx_uint_t,
     allow_introspection: ngx_flag_t,
     body_max_size: usize,
 };
@@ -51,151 +52,12 @@ const graphql_ctx = extern struct {
     lccf: [*c]graphql_loc_conf,
 };
 
-// GraphQL parse result
-const ParseResult = struct {
-    max_depth: u32,
-    has_introspection: bool,
-    is_valid: bool,
-    error_message: []const u8,
-};
+const selection = @import("selection.zig");
 
-// Parse GraphQL query - lightweight tokenizer approach
-// Tracks brace depth and detects introspection queries
-fn parseGraphQL(query: []const u8) ParseResult {
-    var depth: u32 = 0;
-    var max_depth: u32 = 0;
-    var has_introspection = false;
-    var in_string = false;
-    var in_block_string = false;
-    var in_comment = false;
-    var i: usize = 0;
-
-    while (i < query.len) : (i += 1) {
-        const c = query[i];
-
-        // Handle comments (# to end of line)
-        if (in_comment) {
-            if (c == '\n') {
-                in_comment = false;
-            }
-            continue;
-        }
-
-        if (in_block_string) {
-            if (c == '"' and i + 2 < query.len and query[i + 1] == '"' and query[i + 2] == '"') {
-                in_block_string = false;
-                i += 2;
-            }
-            continue;
-        }
-
-        // Handle strings (skip content inside quotes). A quote is escaped only
-        // when preceded by an odd-length run of backslashes.
-        if (in_string) {
-            if (c == '"') {
-                var slash_count: usize = 0;
-                var j = i;
-                while (j > 0 and query[j - 1] == '\\') {
-                    slash_count += 1;
-                    j -= 1;
-                }
-                if (slash_count % 2 == 0) in_string = false;
-            }
-            continue;
-        }
-
-        // Start of comment
-        if (c == '#') {
-            in_comment = true;
-            continue;
-        }
-
-        if (c == '.' and i + 2 < query.len and query[i + 1] == '.' and query[i + 2] == '.') {
-            return ParseResult{
-                .max_depth = max_depth,
-                .has_introspection = has_introspection,
-                .is_valid = false,
-                .error_message = "Fragments are unsupported by the depth policy",
-            };
-        }
-
-        // Start of block or regular string
-        if (c == '"') {
-            if (i + 2 < query.len and query[i + 1] == '"' and query[i + 2] == '"') {
-                in_block_string = true;
-                i += 2;
-            } else {
-                in_string = true;
-            }
-            continue;
-        }
-
-        // Track brace depth for nesting
-        if (c == '{') {
-            depth += 1;
-            if (depth > max_depth) {
-                max_depth = depth;
-            }
-        } else if (c == '}') {
-            if (depth == 0) {
-                return ParseResult{
-                    .max_depth = max_depth,
-                    .has_introspection = has_introspection,
-                    .is_valid = false,
-                    .error_message = "Unmatched closing brace in query",
-                };
-            }
-            depth -= 1;
-        }
-
-        // Check for introspection queries (__schema, __type)
-        if (c == '_' and i + 1 < query.len and query[i + 1] == '_') {
-            // Check for __schema
-            if (i + 8 <= query.len) {
-                const token = query[i..@min(i + 8, query.len)];
-                if (std.mem.eql(u8, token, "__schema")) {
-                    has_introspection = true;
-                }
-            }
-            // Check for __type
-            if (i + 6 <= query.len) {
-                const token = query[i..@min(i + 6, query.len)];
-                if (std.mem.eql(u8, token, "__type")) {
-                    has_introspection = true;
-                }
-            }
-        }
-    }
-
-    // Check for unclosed string first (may affect brace counting)
-    if (in_string or in_block_string) {
-        return ParseResult{
-            .max_depth = max_depth,
-            .has_introspection = has_introspection,
-            .is_valid = false,
-            .error_message = "Unclosed string in query",
-        };
-    }
-
-    // Check for unclosed braces
-    if (depth != 0) {
-        return ParseResult{
-            .max_depth = max_depth,
-            .has_introspection = has_introspection,
-            .is_valid = false,
-            .error_message = "Unclosed braces in query",
-        };
-    }
-
-    return ParseResult{
-        .max_depth = max_depth,
-        .has_introspection = has_introspection,
-        .is_valid = true,
-        .error_message = "",
-    };
+fn parseGraphQL(query: []const u8) selection.Result {
+    return selection.inspect(query, null);
 }
 
-// Send GraphQL-formatted error response
 fn sendGraphQLErrorStatus(r: [*c]ngx_http_request_t, message: []const u8, status: ngx_uint_t) ngx_int_t {
     // Set content type
     const content_type = ngx_string("application/json");
@@ -326,14 +188,14 @@ export fn ngx_http_graphql_body_handler(r: [*c]ngx_http_request_t) callconv(.c) 
 
     // Parse request body as JSON
     var cj = CJSON.init(r.*.pool);
-    const json_root = cj.decode(body) catch {
+    const json_root = cj.decodeStrict(body) catch {
         _ = sendGraphQLError(r, "Invalid JSON body");
         http.ngx_http_finalize_request(r, NGX_DONE);
         return;
     };
 
     // Extract "query" field from JSON
-    const query_node = cjson.cJSON_GetObjectItem(json_root, "query");
+    const query_node = cjson.cJSON_GetObjectItemCaseSensitive(json_root, "query");
     if (query_node == core.nullptr(cjson.cJSON)) {
         _ = sendGraphQLError(r, "Missing query field");
         http.ngx_http_finalize_request(r, NGX_DONE);
@@ -355,7 +217,17 @@ export fn ngx_http_graphql_body_handler(r: [*c]ngx_http_request_t) callconv(.c) 
     const query_slice = core.slicify(u8, query_str.data, query_str.len);
 
     // Parse and validate GraphQL query
-    const parse_result = parseGraphQL(query_slice);
+    var operation: ?[]const u8 = null;
+    const op = cjson.cJSON_GetObjectItemCaseSensitive(json_root, "operationName");
+    if (op != null and cjson.cJSON_IsNull(op) != 1) {
+        const name = CJSON.stringValue(op) orelse {
+            _ = sendGraphQLError(r, "Invalid operationName");
+            http.ngx_http_finalize_request(r, NGX_DONE);
+            return;
+        };
+        operation = ngx.string.make_slice(name);
+    }
+    const parse_result = selection.inspect(query_slice, operation);
 
     if (!parse_result.is_valid) {
         _ = sendGraphQLError(r, parse_result.error_message);
@@ -364,7 +236,12 @@ export fn ngx_http_graphql_body_handler(r: [*c]ngx_http_request_t) callconv(.c) 
     }
 
     // Check depth limit
-    const max_allowed_depth: u32 = @intCast(lccf.*.max_depth);
+    if (lccf.*.max_fields > 0 and parse_result.fields > lccf.*.max_fields) {
+        _ = sendGraphQLError(r, "Query field count exceeds limit");
+        http.ngx_http_finalize_request(r, NGX_DONE);
+        return;
+    }
+    const max_allowed_depth = lccf.*.max_depth;
     if (parse_result.max_depth > max_allowed_depth) {
         // Build error message with depth info
         var depth_error: [128]u8 = undefined;
@@ -435,6 +312,7 @@ export fn ngx_http_graphql_handler(r: [*c]ngx_http_request_t) callconv(.c) ngx_i
 fn create_loc_conf(cf: [*c]ngx_conf_t) callconv(.c) ?*anyopaque {
     if (core.ngz_pcalloc_c(graphql_loc_conf, cf.*.pool)) |p| {
         p.*.enabled = conf.NGX_CONF_UNSET;
+        p.*.max_fields = conf.NGX_CONF_UNSET_UINT;
         p.*.max_depth = conf.NGX_CONF_UNSET_UINT;
         p.*.allow_introspection = conf.NGX_CONF_UNSET;
         p.*.body_max_size = conf.NGX_CONF_UNSET_SIZE;
@@ -458,6 +336,10 @@ fn merge_loc_conf(
 
     if (c.*.max_depth == conf.NGX_CONF_UNSET_UINT) {
         c.*.max_depth = if (prev.*.max_depth == conf.NGX_CONF_UNSET_UINT) 10 else prev.*.max_depth;
+    }
+
+    if (c.*.max_fields == conf.NGX_CONF_UNSET_UINT) {
+        c.*.max_fields = if (prev.*.max_fields == conf.NGX_CONF_UNSET_UINT) 0 else prev.*.max_fields;
     }
 
     if (c.*.allow_introspection == conf.NGX_CONF_UNSET) {
@@ -513,6 +395,14 @@ export const ngx_http_graphql_commands = [_]ngx_command_t{
         .set = conf.ngx_conf_set_num_slot,
         .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
         .offset = @offsetOf(graphql_loc_conf, "max_depth"),
+        .post = null,
+    },
+    ngx_command_t{
+        .name = ngx_string("graphql_max_fields"),
+        .type = conf.NGX_HTTP_LOC_CONF | conf.NGX_CONF_TAKE1,
+        .set = conf.ngx_conf_set_num_slot,
+        .conf = conf.NGX_HTTP_LOC_CONF_OFFSET,
+        .offset = @offsetOf(graphql_loc_conf, "max_fields"),
         .post = null,
     },
     ngx_command_t{
@@ -619,7 +509,7 @@ test "parseGraphQL - unclosed string" {
 
 test "parseGraphQL - empty query" {
     const result = parseGraphQL("");
-    try expect(result.is_valid);
+    try expect(!result.is_valid);
     try expectEqual(result.max_depth, 0);
 }
 

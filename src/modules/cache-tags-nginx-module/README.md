@@ -22,6 +22,18 @@ Tag-based cache invalidation for nginx responses.
 
 Enable cache tag collection for responses in this location. The module captures the `Cache-Tag` header from upstream responses.
 
+#### cache_tags_ttl
+
+Set `cache_tags_ttl 10m;` alongside `cache_tags;` to expire a tag and all
+its URI mappings ten minutes after the last successful capture. A repeated
+capture refreshes the deadline for the entire tag, even for the same URI.
+Zero disables expiry. Nested locations inherit the setting. Locations sharing
+a tag should use the same TTL because the latest capture sets its lifetime.
+
+Capture, listing and purge reclaim expired metadata under the shared lock.
+Each operation checks at most 256 slots. Expired targets count as missing.
+The TTL leaves physical response bytes in the proxy cache.
+
 #### cache_tags_purge
 
 *syntax:* `cache_tags_purge;`
@@ -116,7 +128,6 @@ Current implementation has these limitations:
 
 - **Wildcard Purge**: Support patterns like `user-*` or `product-*`
 - **Bulk Purge**: Purge multiple tags in one request
-- **Tag TTL**: Automatic expiration of stale tags
 - **Persistence**: Optional disk-backed storage
 - **Richer purge error surface**: expose storage/validation failures beyond the current `method_not_allowed` signal
 

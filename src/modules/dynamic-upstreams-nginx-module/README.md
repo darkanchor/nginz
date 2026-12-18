@@ -351,7 +351,7 @@ That separation is sound. The challenge is making the handoff between those two 
 
 Shared-memory snapshot replacement via `PUT`.
 
-- `dynamic_upstreams_managed` inside an `upstream {}` block registers a 4 MB slab zone and wires the upstream into the balancer peer-source vtable via `upstream_balancer_ensure_hook` + `upstream_balancer_register_peer_source`.
+- `dynamic_upstreams_managed` inside an `upstream {}` block registers a 4 MB slab zone. Default round robin and sticky routing share the same early `upstream_balancer_install_hook`. It wraps peer selection before nginx adds keepalive. Postconfiguration only registers the snapshot source via `upstream_balancer_register_peer_source`. Sticky routing is optional. Rebuild Dynamic Upstreams and Upstream Balancer together when upgrading from the old postconfiguration hook.
 - `PUT` with `{"peers":[{"address":"IP:port","weight":N},...]}` validates the full peer list, builds a new `Snapshot` + `ngx_http_upstream_rr_peers_t` peer graph entirely in slab memory, atomically swaps `store->active`, and marks the previous snapshot as draining.
 - Draining snapshots are freed only when their refcount reaches zero (opportunistically after `PUT` and lazily on the last `du_release_generation` call that decrements to zero).
 - `GET` pins the active snapshot (increments refcount under slab mutex) before iterating peers, then releases it after the JSON body is built — no use-after-free under concurrent `PUT`.

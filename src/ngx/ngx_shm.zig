@@ -14,3 +14,4 @@ pub const ngx_slab_calloc_locked = ngx.ngx_slab_calloc_locked;
 pub const ngx_slab_free_locked = ngx.ngx_slab_free_locked;
 pub const ngx_shmtx_lock = ngx.ngx_shmtx_lock;
 pub const ngx_shmtx_unlock = ngx.ngx_shmtx_unlock;
+pub const cache_tags = @import("ngx_cache_tags_store.zig");
