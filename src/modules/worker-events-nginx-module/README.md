@@ -512,3 +512,12 @@ That architecture makes sense. The dangerous part is not the HTTP endpoint. The 
 ### Engineering Audit Verdict (2026-07-12)
 
 **Verdict: S0 LIFECYCLE/ISOLATION FIXED; S1 ACKNOWLEDGEMENT/CAPACITY/RELOAD FIXED.** The last-created descriptor global has been removed from native consumers. A current-cycle registry is cleared in preconfiguration, and the compatibility publisher succeeds only when exactly one zone exists; zero-zone and multi-zone configurations return an error rather than dereferencing retired state or cross-routing to the last zone. Native publishers now use explicit named zone/channel bindings (`dynamic-upstreams`, `cache-purge`, and `healthcheck`). Native return codes and HTTP responses distinguish append, accepted overwrite of retained history, and failure; cache-purge surfaces those outcomes to its callers. A two-worker full-ring native-publisher proof confirms drop accounting survives graceful reload and the next post-reload event reports its overwrite.
+
+## Reconciling a shared ring
+
+For example, start an empty zone with `worker_events_ring_size 8;` and
+publish 192 cache notifications and 12 membership changes to it. Without
+filters, the next inspection shows generation 204, eight retained events
+and 196 overwritten events in `dropped_events`. Failed publishes do not
+advance the generation. If `history_gap` is true, refresh the consumer's
+state from the authoritative source before advancing its cursor.

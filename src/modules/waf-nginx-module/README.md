@@ -445,3 +445,12 @@ The next reputation-model step remains intentionally deferred. A first attempt a
 ### Engineering Audit Verdict (2026-07-12)
 
 **Verdict: S1 FIXED; S2 LOCK HOLD REDUCED.** Shared reputation entries are keyed by client IP and effective policy. `waf_body_max_size` rejects oversized inspected bodies, and capacity never evicts active state. The reputation mutex now covers only lookup/decay/compound mutation: policy hashing and time sampling happen before locking, and a discarded diagnostic formatting pass was removed from both lookup and offense paths. The 128-case focused suite remains green. A future SHM-layout version may add an index; the current 256-entry bounded scan remains the correctness-preserving fallback.
+
+## Full reputation table
+
+A policy such as `waf_ban_threshold 1; waf_ban_window 30; waf_ban_duration 60;`
+shares the 256 slots with other policies. A different window for the same
+address can require a separate slot. When all slots are live, a new entry
+increments `$waf_ban_capacity_rejected`. Existing bans stay active through
+graceful reload. A clean request under a different policy does not inherit
+a ban just because the IP matches.

@@ -396,3 +396,12 @@ That architecture is sound. The risky part is the shared metadata design between
 ### Engineering Audit Verdict (2026-07-12)
 
 **Verdict: S1 DEPENDENCY/CAPACITY/RELOAD/ACKNOWLEDGEMENT FIXED.** Cycle preconfiguration clears the cache-tags descriptor and API-enable state, and an enabled purge API now fails configuration when the canonical cache-tags owner/zone cannot be bound. Worker-events publication uses an explicit configured zone/channel pair, so multi-zone topology cannot cross-route purge events. A two-worker 256-tag saturation/reload proof confirms that pre-reload metadata and its rejection counters survive graceful reload and remain purgeable. A full worker-events ring retains its dropped-history accounting through reload and correctly reports the next post-reload overwrite. Responses distinguish an ordinary event publish, an accepted publish that evicted retained ring history, and a failure. Purge responses explicitly state `physical_cache_invalidated:false`; the operation deletes only shared tag metadata, not nginx cache files. The focused 41-case suite is green.
+
+## Checking delivery under load
+
+For example, 192 successful tag notifications and 96 attempts to reach
+an unknown event zone give `attempted=288`, `published=192` and `failed=96`.
+A successful write that displaces an older event also counts toward
+`retention_evicted`. Other publishers sharing that ring can evict events
+too. Keep tracking `physical_cache_invalidated` separately. It stays
+`false` for metadata purges even when every notification succeeds.

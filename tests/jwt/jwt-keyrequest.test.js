@@ -50,11 +50,22 @@ function fetchClose(url, init = {}) {
 }
 
 describe("JWT — Key Request (Subrequest)", () => {
+  let signingKeys = [];
+  let waiting = 0;
+  let gate;
   beforeAll(async () => {
     compressedServer = Bun.serve({
       port: 19005,
       async fetch(req) {
         const url = new URL(req.url);
+        if (url.pathname === "/rotate") {
+          const keys = signingKeys;
+          if (gate) {
+            waiting++;
+            await gate.promise;
+          }
+          return Response.json({ keys });
+        }
         if (url.pathname === "/order-a") {
           await Bun.sleep(80);
           return new Response(buildKeyvalSet("order-a", 8, ORDER_SECRET_A), {
@@ -94,6 +105,37 @@ describe("JWT — Key Request (Subrequest)", () => {
     try { unlinkSync("tests/jwt/dup-local.json"); } catch {}
     try { unlinkSync("tests/jwt/dup-local-invalid.json"); } catch {}
     cleanupRuntime(MODULE);
+  });
+
+  test("in-flight JWKS responses keep their own key set across rotation", async () => {
+    const jwk = (kid, key) => ({ kty: "oct", alg: "HS256", kid, k: Buffer.from(key).toString("base64url") });
+    const old = jwk("old", SUBREQ_SECRET_A), next = jwk("next", SUBREQ_SECRET_B);
+    async function verify(kid, secret, alg = "HS256") {
+      const token = createHS256Token({ sub: "rotation", exp: FAR_FUTURE }, secret, { kid, alg });
+      const res = await fetchClose(TEST_URL + "/rotation", { headers: { Authorization: "Bearer " + token } });
+      await res.text();
+      return res.status;
+    }
+    signingKeys = [old];
+    gate = Promise.withResolvers();
+    const blocked = Array.from({ length: 5 }, () => verify("old", SUBREQ_SECRET_A));
+    try {
+      for (let n = 0; n < 100 && waiting !== 5; n++) await Bun.sleep(10);
+      expect(waiting).toBe(5);
+      signingKeys = [old, next];
+    } finally {
+      gate.resolve();
+      gate = null;
+    }
+    expect(await Promise.all(blocked)).toEqual(Array(5).fill(200));
+    expect(await Promise.all([verify("old", SUBREQ_SECRET_A), verify("next", SUBREQ_SECRET_B)])).toEqual([200, 200]);
+    signingKeys = [next];
+    for (let i = 0; i < 8; i++) {
+      expect(await Promise.all([
+        verify("old", SUBREQ_SECRET_A), verify("next", SUBREQ_SECRET_A),
+        verify("next", SUBREQ_SECRET_B, "RS256"), verify("next", SUBREQ_SECRET_B),
+      ])).toEqual([401, 401, 401, 200]);
+    }
   });
 
   test("accepts token signed with key fetched via subrequest", async () => {

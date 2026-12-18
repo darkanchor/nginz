@@ -112,6 +112,13 @@ describe('native WeChat message notifications', () => {
         }
     });
 
+    test('parallel redelivery keeps every verified message available to the application', async () => {
+        const body = JSON.stringify({ Event: 'xpay_goods_deliver_notify', MsgId: 'retry-1' });
+        const value = fixture(body);
+        const replies = await Promise.all(Array.from({ length: 24 }, () => request(value)));
+        for (const reply of replies) expect([reply.status, reply.text]).toEqual([200, body]);
+    });
+
     test('passes XML plaintext from XML envelopes and CDATA', async () => {
         const body = '<xml><Event><![CDATA[wxa_media_check]]></Event><Text>中文 &amp; text</Text></xml>';
         const reply = await push(body, { xml: true });

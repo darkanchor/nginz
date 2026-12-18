@@ -137,6 +137,7 @@ function writeWafSaturationConfig(path) {
             waf_ban_threshold 1;
             waf_ban_window ${index + 1};
             waf_ban_duration 60;
+            add_header X-Worker $pid always;
             add_header X-WAF-Ban-Entries $waf_ban_entries always;
             add_header X-WAF-Ban-Capacity-Rejected $waf_ban_capacity_rejected always;
             add_header X-WAF-Ban-Reclaimed $waf_ban_reclaimed always;
@@ -158,7 +159,7 @@ http {
     variables_hash_bucket_size 128;
 
     server {
-        listen 8888;
+        listen 8888 reuseport;
 ${locations}
     }
 }
@@ -1009,12 +1010,15 @@ describe("waf module", () => {
       await startNginz(saturationConfigPath, MODULE);
 
       try {
+        const oldWorkers = new Set();
         for (let index = 0; index < 257; index += 1) {
           const res = await fetchNoKeepAlive(`${TEST_URL}/capacity/${index}?q=union%20select`);
           expect(res.status).toBe(200);
+          oldWorkers.add(res.headers.get("x-worker"));
           expect(await res.text()).toContain("capacity response");
         }
 
+        expect(oldWorkers.size).toBe(2);
         const saturated = await fetchNoKeepAlive(`${TEST_URL}/capacity/256?clean=1`);
         expect(saturated.status).toBe(200);
         expect(saturated.headers.get("x-waf-ban-entries")).toBe("256");
@@ -1031,6 +1035,28 @@ describe("waf module", () => {
         expect(afterReloadMetrics.status).toBe(200);
         expect(afterReloadMetrics.headers.get("x-waf-ban-entries")).toBe("256");
         expect(afterReloadMetrics.headers.get("x-waf-ban-capacity-rejected")).toBe("1");
+
+        const latencies = [];
+        const workers = new Set();
+        // Same IP, 256 live bans, and a different policy that could not
+        // allocate a slot. Clean requests must never inherit another ban.
+        for (let batch = 0; batch < 24; batch++) {
+          await Promise.all(Array.from({ length: 24 }, async (_, n) => {
+            const index = n % 2 ? 256 : (batch * 24 + n) % 256;
+            const start = performance.now();
+            const res = await fetchNoKeepAlive(TEST_URL + "/capacity/" + index + "?clean=1");
+            const pid = res.headers.get("x-worker");
+            if (!oldWorkers.has(pid)) workers.add(pid);
+            expect(res.status).toBe(index === 256 ? 200 : 403);
+            await res.arrayBuffer();
+            latencies.push(performance.now() - start);
+          }));
+        }
+        expect(workers.size).toBe(2);
+        latencies.sort((a, b) => a - b);
+        const p95 = latencies[Math.floor(latencies.length * 0.95)];
+        console.info("WAF at capacity, 24 concurrent, p95 ms", p95.toFixed(2));
+        expect(p95).toBeLessThan(1000);
 
         const postReloadBan = await fetchNoKeepAlive(`${TEST_URL}/capacity/0?clean=1`);
         expect(postReloadBan.status).toBe(403);

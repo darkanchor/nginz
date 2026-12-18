@@ -370,3 +370,11 @@ Progress from implemented parity waves:
 ### Engineering Audit Verdict (2026-07-12)
 
 **Verdict: S0 FIXED (algorithm and key-selection policy).** Verification now requires the token algorithm to equal the key's declared algorithm, invalid JWKS algorithm/type combinations are skipped, and multi-key selection fails shut on missing or unknown `kid` by default. `jwt_strict_kid off` is an explicit legacy escape hatch. Keyval objects support explicit `{ "key": ..., "alg": ... }` bindings, and focused integration coverage proves RSA same-key hash substitution and unknown/missing `kid` rejection. Broader negative curve/type and signature-shape matrices remain defense-in-depth follow-up coverage.
+
+## Rotating a provider key
+
+With `jwt_key_request /rotation-keys;` publish both keys under distinct
+`kid` values before issuing tokens with the new key. Allow old tokens to
+expire before withdrawing their key. In-flight requests verify against
+their own subrequest response. Once it contains only the new key, old
+IDs, mismatched signatures and incompatible algorithms fail with 401.

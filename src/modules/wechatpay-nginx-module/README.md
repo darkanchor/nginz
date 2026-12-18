@@ -471,3 +471,16 @@ application. See [the design and official references](XPAY-PROPOSAL.md).
 
 Validation: `zig test src/modules/wechatpay-nginx-module/xpay.zig -lc` and
 `bun test tests/xpay/ tests/wechatpay/` (the Bun suite builds nginz first).
+
+## Platform key changes and retries
+
+Update `wechatpay_public_key_file` and `wechatpay_serial` together, test
+the configuration and reload. Retiring workers may still use the old key.
+A serial matching the new configuration alone cannot authenticate an old
+signature. A previously accepted nonce remains protected across a graceful
+reload, including when the new platform key signs it.
+
+For a burst of identical signed payment callbacks within the replay window,
+one request passes verification and duplicates receive 401. The separate
+message-push verifier allows authenticated redelivery. Deduplicate business
+effects using the provider's event identifier in either workflow.

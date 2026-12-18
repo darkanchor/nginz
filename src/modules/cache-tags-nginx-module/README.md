@@ -149,3 +149,11 @@ Current implementation has these limitations:
 ### Engineering Audit Verdict (2026-07-12)
 
 **Verdict: S1 CAPACITY/RELOAD FIXED.** Oversized tags/URIs and full tag/URI tables are rejected without overwriting live mappings, with cumulative rejection counters exposed by the listing API. The listing response is bounded for a full table and JSON-escapes stored tag text. The focused 19-case shared-worker suite proves saturated metadata and counters survive graceful reload. Purge responses explicitly state `physical_cache_invalidated:false`: this module removes tag metadata only and does not claim to evict nginx cache files.
+
+## Expiration during a purge
+
+With `cache_tags_ttl 1s;`, a purge after expiry may remove zero entries
+even when the original response carried a tag. No removal notification
+is due for an expired entry reclaimed during lookup. With live tags
+`product-7` and `product-7-child`, an exact purge of `product-7` leaves
+the child for a subsequent prefix purge.

@@ -1,6 +1,6 @@
 import { spawnSync } from "bun";
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
-import { existsSync, mkdirSync, rmSync } from "fs";
+import { existsSync, mkdirSync, rmSync, readFileSync } from "fs";
 import { join } from "path";
 import {
   startNginz,
@@ -880,3 +880,68 @@ describe("cache tag expiry shared across workers", () => {
     expect(await list()).toEqual([{ tag: "permanent", uris: 1 }]);
   });
 });
+
+test("reconcile exact, prefix and membership events across expiry, ring wrap and reload", async () => {
+  const runtime = await startNginz("tests/cache-purge/nginx-churn.conf", MODULE);
+  const workers = new Set();
+  const totals = { attempted: 0, published: 0, retention_evicted: 0, failed: 0 };
+  const capture = async (tag, path = "api") => {
+    const response = await fetchClose(TEST_URL + "/" + path + "?tag=" + tag);
+    expect(response.status).toBe(200);
+    workers.add(response.headers.get("x-worker"));
+    await response.text();
+  };
+  async function remove(path, target, count) {
+    const res = await fetchClose(TEST_URL + "/" + path, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ targets: [target] }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.physical_cache_invalidated).toBe(false);
+    expect(body.purged).toBe(count);
+    for (const key of Object.keys(totals)) totals[key] += body.worker_events[key];
+  }
+  async function pair(id) {
+    const tag = "item-" + id + "-";
+    await capture(tag + "," + tag + "child");
+    await remove("cache-purge", tag, 1);
+    await remove("prefix", tag, 1);
+    await capture("fail-" + id);
+    await remove("unavailable", "fail-" + id, 1);
+  }
+  try {
+    await capture("expire", "temporary");
+    for (let batch = 0; batch < 12; batch++) {
+      const publication = fetchClose(TEST_URL + "/members", {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ peers: [{ address: "127.0.0.1:" + (20100 + batch) }] }),
+      });
+      await Promise.all(Array.from({ length: 8 }, (_, n) => pair(batch * 8 + n)));
+      expect((await (await publication).json()).generation).toBe(batch + 1);
+      if (batch === 5) {
+        expect(workers.size).toBe(2);
+        workers.clear();
+        await reloadNginz();
+        await Bun.sleep(1050);
+        await remove("cache-purge", "expire", 0);
+      }
+      const ring = await getWorkerEvents("cache", 0);
+      expect(ring.events).toHaveLength(8);
+      expect(ring.newest_generation).toBe(totals.published + batch + 1);
+      expect(ring.dropped_events + ring.events.length).toBe(ring.newest_generation);
+      expect(ring.history_gap).toBe(true);
+      expect(ring.events.map(e => e.generation)).toEqual(Array.from({ length: 8 }, (_, n) => ring.oldest_generation + n));
+    }
+    expect(workers.size).toBe(2);
+    expect(totals.attempted).toBe(288);
+    expect(totals.failed).toBe(96);
+    expect(totals.published).toBe(192);
+    expect(totals.retention_evicted).toBeGreaterThanOrEqual(184);
+    expect((await (await fetchClose(TEST_URL + "/cache-tags")).json()).tags).toEqual([]);
+    expect(readFileSync(join(runtime, "logs/error.log"), "utf8")).not.toContain("exited on signal");
+  } finally {
+    await stopNginz();
+    cleanupRuntime(MODULE);
+  }
+}, 20000);
