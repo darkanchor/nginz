@@ -45,9 +45,6 @@ const MAX_UPSTREAM_NAME_LEN: usize = 127;
 
 extern var ngx_exiting: ngx_uint_t;
 const fetch = http.fetch;
-var probe_ssl: [*c]ngx.ssl.ngx_ssl_t = null;
-var probe_ca: ngx_str_t = .{};
-var probe_dns: ?*fetch.NameService = null;
 var service_job: ProbeJob = .{};
 
 // ── Probe feature flags ─────────────────────────────────────────────────────
@@ -72,6 +69,12 @@ const ProbeMatchResult = struct {
 };
 
 // ── Config structs ───────────────────────────────────────────────────────────
+
+const healthcheck_main_conf = extern struct {
+    probe_ssl: [*c]ngx.ssl.ngx_ssl_t,
+    probe_ca: ngx_str_t,
+    probe_dns: ?*fetch.NameService,
+};
 
 const healthcheck_loc_conf = extern struct {
     status_enabled: ngx_flag_t,
@@ -363,7 +366,11 @@ fn upstream_probe_zone_init(zone: [*c]core.ngx_shm_zone_t, data: ?*anyopaque) ca
     return NGX_OK;
 }
 
-// ── Location and upstream config lifecycle ───────────────────────────────────
+// ── Config lifecycle ─────────────────────────────────────────────────────────
+
+fn create_main_conf(cf: [*c]ngx_conf_t) callconv(.c) ?*anyopaque {
+    return core.ngz_pcalloc(healthcheck_main_conf, cf.*.pool);
+}
 
 fn create_loc_conf(cf: [*c]ngx_conf_t) callconv(.c) ?*anyopaque {
     if (core.ngz_pcalloc_c(healthcheck_loc_conf, cf.*.pool)) |p| {
@@ -556,14 +563,27 @@ const ProbeJob = struct {
 
     fn start(self: *ProbeJob, timer: *core.ngx_event_t, host: []const u8, path: []const u8, port: u16, timeout: usize, flags: u8, min: usize, max: usize, body: []const u8) void {
         if (ngx_exiting != 0) return;
+        const main_conf = conf.ngx_http_cycle_get_module_main_conf(http.ngx_cycle, &ngx_http_healthcheck_module);
+        const mc: *const healthcheck_main_conf = core.castPtr(healthcheck_main_conf, main_conf) orelse return done(self, error.ResolveFailed);
+        const tls = flags & PROBE_FLAG_TLS != 0;
+        if (tls and mc.probe_ssl == null) return done(self, error.TLS);
         self.min = min;
         self.max = max;
         self.body = body;
         self.pool = core.ngx_create_pool(4096, timer.log) orelse return done(self, error.NoMemory);
         const wire = std.fmt.bufPrint(&self.request, "GET {s} HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\nUser-Agent: nginz-healthcheck\r\n\r\n", .{ path, host }) catch return done(self, error.TooLarge);
-        const tls = flags & PROBE_FLAG_TLS != 0;
-        if (tls and probe_ssl == null) return done(self, error.TLS);
-        self.client = fetch.Client.start(self.pool, .{ .host = host, .port = port, .wire = wire, .dns = probe_dns, .tls = if (tls) probe_ssl else null, .timeout = timeout, .max_body = if (body.len == 0) 0 else 4096, .prefix_only = true, .data = self, .done = done }) orelse return done(self, error.NoMemory);
+        self.client = fetch.Client.start(self.pool, .{
+            .host = host,
+            .port = port,
+            .wire = wire,
+            .dns = mc.probe_dns,
+            .tls = if (tls) mc.probe_ssl else null,
+            .timeout = timeout,
+            .max_body = if (body.len == 0) 0 else 4096,
+            .prefix_only = true,
+            .data = self,
+            .done = done,
+        }) orelse return done(self, error.NoMemory);
     }
 
     fn cancel(self: *ProbeJob) void {
@@ -1727,9 +1747,6 @@ fn ngx_http_healthcheck_variable(
 
 fn preconfiguration(cf: [*c]ngx_conf_t) callconv(.c) ngx_int_t {
     _ = cf;
-    probe_ssl = null;
-    probe_ca = .{};
-    probe_dns = null;
     // Reset per-config-cycle globals before directive parsing starts.
     // The master process parses reloads in-place; any pointer or option left
     // here would otherwise be inherited by new workers after its cycle pool is
@@ -1761,25 +1778,28 @@ fn preconfiguration(cf: [*c]ngx_conf_t) callconv(.c) ngx_int_t {
     return NGX_OK;
 }
 
-fn setProbeCA(cf: [*c]ngx_conf_t, _: [*c]ngx_command_t, _: ?*anyopaque) callconv(.c) [*c]u8 {
+fn setProbeCA(cf: [*c]ngx_conf_t, _: [*c]ngx_command_t, data: ?*anyopaque) callconv(.c) [*c]u8 {
+    const mc: *healthcheck_main_conf = core.castPtr(healthcheck_main_conf, data) orelse return conf.NGX_CONF_ERROR;
     var i: ngx_uint_t = 1;
     const arg = ngx.array.ngx_array_next(ngx_str_t, cf.*.args, &i) orelse return conf.NGX_CONF_ERROR;
-    if (probe_ca.len != 0 or arg.*.len == 0) return configError(cf, "invalid or duplicate health_probe_trusted_certificate");
-    probe_ca = arg.*;
+    if (mc.probe_ca.len != 0 or arg.*.len == 0) return configError(cf, "invalid or duplicate health_probe_trusted_certificate");
+    mc.probe_ca = arg.*;
     return conf.NGX_CONF_OK;
 }
 
 fn configureTransport(cf: [*c]ngx_conf_t) ngx_int_t {
-    if (!healthcheck_probe_enabled and upstream_probe_count == 0 and peer_probe_count == 0 and probe_ca.len == 0) return NGX_OK;
+    const main_conf = conf.ngx_http_conf_get_module_main_conf(cf, &ngx_http_healthcheck_module);
+    const mc: *healthcheck_main_conf = core.castPtr(healthcheck_main_conf, main_conf) orelse return NGX_ERROR;
+    if (!healthcheck_probe_enabled and upstream_probe_count == 0 and peer_probe_count == 0 and mc.probe_ca.len == 0) return NGX_OK;
     const clcf = core.castPtr(http.ngx_http_core_loc_conf_t, conf.ngx_http_conf_get_module_loc_conf(cf, &ngx_http_core_module)) orelse return NGX_ERROR;
-    probe_dns = fetch.resolver(cf, clcf.*.resolver) orelse return NGX_ERROR;
-    var tls = healthcheck_probe_flags & PROBE_FLAG_TLS != 0 or probe_ca.len != 0;
+    mc.probe_dns = fetch.resolver(cf, clcf.*.resolver) orelse return NGX_ERROR;
+    var tls = healthcheck_probe_flags & PROBE_FLAG_TLS != 0 or mc.probe_ca.len != 0;
     for (upstream_probes[0..upstream_probe_count]) |*p| tls = tls or p.flags & PROBE_FLAG_TLS != 0;
     for (peer_probes[0..peer_probe_count]) |*p| tls = tls or p.flags & PROBE_FLAG_TLS != 0;
     if (tls) {
-        probe_ssl = core.ngz_pcalloc(ngx.ssl.ngx_ssl_t, cf.*.pool) orelse return NGX_ERROR;
-        if (!ngx.ssl.configure_verified_client(cf, probe_ssl)) return NGX_ERROR;
-        if (probe_ca.len != 0 and !ngx.ssl.add_trusted_certificate(cf, probe_ssl, &probe_ca)) return NGX_ERROR;
+        mc.probe_ssl = core.ngz_pcalloc(ngx.ssl.ngx_ssl_t, cf.*.pool) orelse return NGX_ERROR;
+        if (!ngx.ssl.configure_verified_client(cf, mc.probe_ssl)) return NGX_ERROR;
+        if (mc.probe_ca.len != 0 and !ngx.ssl.add_trusted_certificate(cf, mc.probe_ssl, &mc.probe_ca)) return NGX_ERROR;
     }
     return NGX_OK;
 }
@@ -1965,7 +1985,7 @@ fn healthcheck_exit_process(_: [*c]core.ngx_cycle_t) callconv(.c) void {
 export const ngx_http_healthcheck_module_ctx = ngx_http_module_t{
     .preconfiguration = preconfiguration,
     .postconfiguration = postconfiguration,
-    .create_main_conf = null,
+    .create_main_conf = create_main_conf,
     .init_main_conf = null,
     .create_srv_conf = create_srv_conf,
     .merge_srv_conf = merge_srv_conf,

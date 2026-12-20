@@ -26,16 +26,7 @@ extern fn ngx_resolver_create([*c]ngx.ngx_conf_t, [*c]core.ngx_str_t, core.ngx_u
 extern fn ngx_resolve_start(Resolver, Resolve) Resolve;
 extern fn ngx_resolve_name(Resolve) Int;
 extern fn ngx_resolve_name_done(Resolve) void;
-extern fn ngx_ssl_create_connection([*c]ssl.ngx_ssl_t, Conn, core.ngx_uint_t) Int;
-extern fn ngx_ssl_handshake(Conn) Int;
-extern fn ngx_ssl_shutdown(Conn) Int;
-extern fn SSL_ctrl(?*ngx.SSL, c_int, c_long, ?*anyopaque) c_long;
-extern fn SSL_set1_host(?*ngx.SSL, [*:0]const u8) c_int;
-extern fn SSL_get0_param(?*ngx.SSL) ?*anyopaque;
-extern fn X509_VERIFY_PARAM_set1_ip_asc(?*anyopaque, [*:0]const u8) c_int;
-extern fn SSL_get_verify_result(?*ngx.SSL) c_long;
 extern fn getsockopt(c_int, c_int, c_int, *c_int, *u32) c_int;
-extern fn inet_pton(c_int, [*:0]const u8, *anyopaque) c_int;
 extern fn fread(*anyopaque, usize, usize, *std.c.FILE) usize;
 
 extern fn fgets([*]u8, c_int, *std.c.FILE) ?[*]u8;
@@ -62,13 +53,7 @@ pub const NameService = struct {
     fn addLine(self: *NameService, pool: Pool, line: []const u8) !void {
         var parts = std.mem.tokenizeAny(u8, line[0 .. std.mem.indexOfScalar(u8, line, '#') orelse line.len], " \t\r\n");
         const address = parts.next() orelse return;
-        if (address.len > 45) return;
-        var ip: [16]u8 = undefined;
-        var buffer: [46]u8 = undefined;
-        @memcpy(buffer[0..address.len], address);
-        buffer[address.len] = 0;
-        const z = buffer[0..address.len :0];
-        if (inet_pton(std.c.AF.INET, z.ptr, &ip) != 1 and inet_pton(std.c.AF.INET6, z.ptr, &ip) != 1) return;
+        if (core.IpAddress.parse(address) == null) return;
         const allocator = core.poolAllocator(pool);
         const saved = try allocator.dupe(u8, address);
         while (parts.next()) |name| {
@@ -146,6 +131,7 @@ fn dnsResolver(cf: [*c]ngx.ngx_conf_t, configured: Resolver) Resolver {
 
 pub const Response = struct { status: usize, body: []const u8 };
 pub const Failure = error{ Timeout, ResolveFailed, ConnectFailed, TLS, IO, Framing, TooLarge, NoMemory };
+/// The client borrows the host, wire bytes and TLS name until completion or cancellation.
 pub const Options = struct {
     host: []const u8,
     port: u16,
@@ -196,7 +182,7 @@ pub const Client = struct {
         if (c.*.ssl != null) {
             c.*.ssl.*.flags.no_wait_shutdown = true;
             c.*.ssl.*.flags.no_send_shutdown = true;
-            _ = ngx_ssl_shutdown(c);
+            _ = ssl.ngx_ssl_shutdown(c);
         }
         ngx_close_connection(c);
     }
@@ -295,24 +281,9 @@ pub const Client = struct {
         self.finish(if (self.addr_count == 0) error.ResolveFailed else error.ConnectFailed);
     }
 
-    fn enableTLS(self: *Client, c: Conn) bool {
-        if (ngx_ssl_create_connection(self.opts.tls, c, 2) != core.NGX_OK) return false;
-        const session = c.*.ssl.*.connection;
-        const name = self.opts.tls_name orelse self.opts.host;
-        if (name.len == 0 or name.len > 255 or std.mem.indexOfScalar(u8, name, 0) != null) return false;
-        var text: [256]u8 = undefined;
-        @memcpy(text[0..name.len], name);
-        text[name.len] = 0;
-        const z = text[0..name.len :0];
-        var ip: [16]u8 = undefined;
-        if (inet_pton(std.c.AF.INET, z.ptr, &ip) == 1 or inet_pton(std.c.AF.INET6, z.ptr, &ip) == 1)
-            return X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(session), z.ptr) == 1;
-        return SSL_set1_host(session, z.ptr) == 1 and SSL_ctrl(session, 55, 0, @ptrCast(&text)) == 1;
-    }
-
     fn handshake(c: Conn) callconv(.c) void {
         const self: *Client = @ptrCast(@alignCast(c.*.data.?));
-        if (!c.*.ssl.*.flags.handshaked or SSL_get_verify_result(c.*.ssl.*.connection) != 0) return self.finish(error.TLS);
+        if (!ssl.client_handshake_verified(c)) return self.finish(error.TLS);
         c.*.read.*.handler = drive;
         c.*.write.*.handler = drive;
         drive(c.*.write);
@@ -330,9 +301,10 @@ pub const Client = struct {
             }
             self.connecting = false;
             if (self.opts.tls != null) {
-                if (!self.enableTLS(c)) return self.finish(error.TLS);
+                const name = self.opts.tls_name orelse self.opts.host;
+                if (!ssl.create_verified_client_connection(self.opts.tls, c, name)) return self.finish(error.TLS);
                 c.*.ssl.*.handler = handshake;
-                const rc = ngx_ssl_handshake(c);
+                const rc = ssl.ngx_ssl_handshake(c);
                 if (rc == core.NGX_AGAIN) return;
                 if (rc != core.NGX_OK) return self.finish(error.TLS);
                 return handshake(c);

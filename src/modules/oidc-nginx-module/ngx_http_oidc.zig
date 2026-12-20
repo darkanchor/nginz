@@ -1066,16 +1066,16 @@ fn get_host(url: ngx_str_t) Host {
 // ============================================================================
 
 fn build_token_request(
-    r: [*c]ngx_http_request_t,
-    rctx: [*c]oidc_request_ctx,
-) ?ngx_str_t {
+    pool: [*c]ngx_pool_t,
+    rctx: *const oidc_request_ctx,
+    host: Host,
+) ?[]const u8 {
     const lccf = rctx.*.lccf;
-    const host = get_host(lccf.*.token_endpoint);
 
     // Build POST body
     const body_max_len: usize = 256 + rctx.*.state.len + lccf.*.redirect_uri.len * 3 +
         lccf.*.client_id.len + lccf.*.client_secret.len + rctx.*.code_verifier.len;
-    const body_buf = core.castPtr(u8, core.ngx_pnalloc(r.*.pool, body_max_len)) orelse return null;
+    const body_buf = core.castPtr(u8, core.ngx_pnalloc(pool, body_max_len)) orelse return null;
 
     var write: [*c]u8 = body_buf;
     write = ngx_sprintf(write, "grant_type=authorization_code&");
@@ -1083,7 +1083,7 @@ fn build_token_request(
     write = ngx_sprintf(write, "redirect_uri=");
 
     // URL encode redirect_uri
-    const redirect_encoded = urlEncode(r.*.pool, core.slicify(u8, lccf.*.redirect_uri.data, lccf.*.redirect_uri.len)) orelse return null;
+    const redirect_encoded = urlEncode(pool, core.slicify(u8, lccf.*.redirect_uri.data, lccf.*.redirect_uri.len)) orelse return null;
     write = ngx_sprintf(write, "%V&", &redirect_encoded);
 
     write = ngx_sprintf(write, "client_id=%V", &lccf.*.client_id);
@@ -1102,7 +1102,7 @@ fn build_token_request(
 
     // Build HTTP request
     const req_max_len: usize = body_len + 512 + host.path.len + host.host.len;
-    const req_buf = core.castPtr(u8, core.ngx_pnalloc(r.*.pool, req_max_len)) orelse return null;
+    const req_buf = core.castPtr(u8, core.ngx_pnalloc(pool, req_max_len)) orelse return null;
 
     write = req_buf;
     write = ngx_sprintf(write, "POST %V HTTP/1.1\r\n", &host.path);
@@ -1116,15 +1116,14 @@ fn build_token_request(
     @memcpy(write[0..body_len], body_buf[0..body_len]);
     write += body_len;
 
-    const req_len = core.ngz_len(req_buf, write);
-    return ngx_str_t{ .len = req_len, .data = req_buf };
+    return req_buf[0..core.ngz_len(req_buf, write)];
 }
 
 const fetch = http.fetch;
 const Stage = enum(u8) { initial, discovery, token, keys };
 
 // Only metadata is shared. A callback POST belongs to exactly one request.
-// Job storage never refers into the first waiter's pool or a replaceable cache.
+// The job pool owns the fetch buffers independently of waiters and cache refreshes.
 const Job = struct {
     pool: [*c]ngx_pool_t,
     loc: *oidc_loc_conf,
@@ -1176,7 +1175,7 @@ const Job = struct {
             .keys => lc.*.keys_job,
             else => null,
         };
-        const job = shared orelse create(r, ctx, kind) orelse return NGX_ERROR;
+        const job = shared orelse create(ctx, kind) orelse return NGX_ERROR;
         ctx.job = job;
         ctx.stage = kind;
         ctx.prev = null;
@@ -1194,7 +1193,7 @@ const Job = struct {
         return NGX_AGAIN;
     }
 
-    fn create(r: [*c]ngx_http_request_t, ctx: *oidc_request_ctx, kind: Stage) ?*Job {
+    fn create(ctx: *const oidc_request_ctx, kind: Stage) ?*Job {
         const lc = ctx.lccf;
         const url = switch (kind) {
             .discovery => lc.*.discovery_url,
@@ -1221,10 +1220,10 @@ const Job = struct {
         } else {
             const target = get_host(url);
             const host = alloc.dupe(u8, target.host.data[0..target.host.len]) catch return null;
-            const wire = if (kind == .token) blk: {
-                const request = build_token_request(r, ctx) orelse return null;
-                break :blk request.data[0..request.len];
-            } else alloc.print("GET {s} HTTP/1.1\r\nHost: {s}\r\nAccept: application/json\r\nConnection: close\r\n\r\n", .{ target.path.data[0..target.path.len], host }) catch return null;
+            const wire = if (kind == .token)
+                build_token_request(pool, ctx, target) orelse return null
+            else
+                alloc.print("GET {s} HTTP/1.1\r\nHost: {s}\r\nAccept: application/json\r\nConnection: close\r\n\r\n", .{ target.path.data[0..target.path.len], host }) catch return null;
             if (target.ssl and lc.*.tls == null) return null;
             job.client = fetch.Client.start(pool, .{ .host = host, .port = target.port, .wire = wire, .tls = if (target.ssl) lc.*.tls else null, .dns = lc.*.dns, .timeout = if (kind == .token) 60000 else lc.*.metadata_timeout, .max_body = MAX_METADATA_RESPONSE_SIZE, .data = job, .done = complete }) orelse return null;
         }
@@ -2210,6 +2209,32 @@ test "hexToBytes invalid" {
     var out: [4]u8 = undefined;
     try expect(!hexToBytes("zzzzzzzz", &out));
     try expect(!hexToBytes("dead", &out)); // Wrong length
+}
+
+test "token POST keeps the endpoint, code and verifier in the job pool" {
+    const log = core.ngx_log_init(core.c_str(""), core.c_str(""));
+    const job_pool = core.ngx_create_pool(PAGE_SIZE, log) orelse return error.OutOfMemory;
+    defer core.ngx_destroy_pool(job_pool);
+    const wire = blk: {
+        const inputs = core.ngx_create_pool(PAGE_SIZE, log) orelse return error.OutOfMemory;
+        defer core.ngx_destroy_pool(inputs);
+        var lc = std.mem.zeroes(oidc_loc_conf);
+        lc.token_endpoint = poolString(inputs, "https://idp/token") orelse return error.OutOfMemory;
+        lc.redirect_uri = ngx_string("https://app/cb");
+        lc.client_id = ngx_string("client");
+        lc.client_secret = ngx_string("secret");
+        var ctx = std.mem.zeroes(oidc_request_ctx);
+        ctx.lccf = &lc;
+        ctx.state = poolString(inputs, "one-time-code") orelse return error.OutOfMemory;
+        ctx.code_verifier = poolString(inputs, "verifier") orelse return error.OutOfMemory;
+        break :blk build_token_request(job_pool, &ctx, get_host(lc.token_endpoint)) orelse return error.OutOfMemory;
+    };
+    const body = "grant_type=authorization_code&code=one-time-code&redirect_uri=https%3A%2F%2Fapp%2Fcb" ++
+        "&client_id=client&client_secret=secret&code_verifier=verifier";
+    try std.testing.expectEqualStrings("POST /token HTTP/1.1\r\nHost: idp\r\n" ++
+        "Content-Type: application/x-www-form-urlencoded\r\n" ++
+        std.fmt.comptimePrint("Content-Length: {d}\r\n", .{body.len}) ++
+        "Connection: close\r\n\r\n" ++ body, wire);
 }
 
 test "discovery and JWKS parsing keep cached strings after the request pool is destroyed" {

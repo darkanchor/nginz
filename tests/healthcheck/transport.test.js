@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { privateCA } from "../private-ca.js";
-import { startNginz, stopNginz, cleanupRuntime, TEST_URL } from "../harness.js";
+import { startNginz, reloadNginz, stopNginz, cleanupRuntime, TEST_URL } from "../harness.js";
 
 const get = path => fetch(TEST_URL + path, { headers: { Connection: "close" } });
 
@@ -34,6 +34,36 @@ test("verified service probes reject unknown CAs and IP/DNS mismatches", async (
     await stopNginz();
     cleanupRuntime("healthcheck");
     server.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 16000);
+
+test("service probes drop and restore private CA trust across graceful reloads", async () => {
+  const dir = mkdtempSync(join(import.meta.dir, "probe-"));
+  let server;
+  try {
+    server = Bun.serve({ hostname: "127.0.0.1", port: 0, tls: privateCA(dir),
+      fetch() { return new Response("healthy"); } });
+    const url = `https://localhost:${server.port}/check`;
+    const trust = `health_probe_trusted_certificate ${dir}/ca.pem;`;
+    await startProbe(dir, url, trust);
+    const trusted = await until(x => x.probe_total_successes > 0);
+
+    writeProbeConfig(dir, url, "");
+    await reloadNginz();
+    const rejected = await until(x => x.probe_total_failures > trusted.probe_total_failures);
+    expect(rejected.probe_last_status).toBe(0);
+    expect(rejected.probe_healthy).toBe(false);
+
+    writeProbeConfig(dir, url, trust);
+    await reloadNginz();
+    const restored = await until(x => x.probe_total_successes > rejected.probe_total_successes);
+    expect(restored.probe_last_status).toBe(200);
+    expect(restored.probe_healthy).toBe(true);
+  } finally {
+    await stopNginz();
+    cleanupRuntime("healthcheck");
+    server?.stop(true);
     rmSync(dir, { recursive: true, force: true });
   }
 }, 16000);
@@ -71,6 +101,10 @@ test("a stalled DNS lookup or HTTP read leaves the only worker available and con
 }, 14000);
 
 async function startProbe(dir, url, settings) {
+  await startNginz(writeProbeConfig(dir, url, settings), "healthcheck");
+}
+
+function writeProbeConfig(dir, url, settings) {
   const file = join(dir, "nginx.conf");
   writeFileSync(file, `daemon off;
 worker_processes 1;
@@ -93,5 +127,5 @@ http {
     location /other { return 200 "available"; }
   }
 }`);
-  await startNginz(file, "healthcheck");
+  return file;
 }

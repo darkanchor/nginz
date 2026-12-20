@@ -70,6 +70,7 @@ const ngx_array_t = array.ngx_array_t;
 const ngx_module_t = module.ngx_module_t;
 const ngx_http_request_t = http.ngx_http_request_t;
 
+extern var ngx_http_module: ngx_module_t;
 extern var ngx_http_core_module: ngx_module_t;
 extern var ngx_http_upstream_module: ngx_module_t;
 
@@ -132,6 +133,13 @@ pub inline fn ngx_http_conf_get_module_main_conf(cf: [*c]ngx_conf_t, m: *ngx_mod
         return p.*.main_conf[m.ctx_index];
     }
     return null;
+}
+
+pub inline fn ngx_http_cycle_get_module_main_conf(cycle: [*c]core.ngx_cycle_t, m: *ngx_module_t) ?*anyopaque {
+    const raw = cycle.*.conf_ctx[ngx_http_module.index];
+    if (raw == null) return null;
+    const ctx: *const ngx_http_conf_ctx_t = @ptrCast(@alignCast(raw));
+    return ctx.main_conf[m.ctx_index];
 }
 
 // server{}

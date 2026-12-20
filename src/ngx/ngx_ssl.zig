@@ -25,7 +25,11 @@ pub const NGX_SSL_DEFAULT_PROTOCOLS = ngx.NGX_SSL_DEFAULT_PROTOCOLS;
 pub const ngx_ssl_create = ngx.ngx_ssl_create;
 pub const ngx_ssl_client_session_cache = ngx.ngx_ssl_client_session_cache;
 pub const ngx_ssl_cleanup_ctx = ngx.ngx_ssl_cleanup_ctx;
+pub extern fn ngx_ssl_handshake(c: [*c]core.ngx_connection_t) core.ngx_int_t;
+pub extern fn ngx_ssl_shutdown(c: [*c]core.ngx_connection_t) core.ngx_int_t;
 
+const NGX_SSL_CLIENT = 2;
+extern fn ngx_ssl_create_connection(client_ssl: [*c]ngx_ssl_t, c: [*c]core.ngx_connection_t, flags: core.ngx_uint_t) core.ngx_int_t;
 extern fn ngx_ssl_trusted_certificate(
     cf: [*c]ngx.ngx_conf_t,
     client_ssl: [*c]ngx_ssl_t,
@@ -33,6 +37,16 @@ extern fn ngx_ssl_trusted_certificate(
     depth: core.ngx_int_t,
 ) core.ngx_int_t;
 extern fn SSL_CTX_set_default_verify_paths(ctx: ?*ngx.SSL_CTX) c_int;
+
+const X509_VERIFY_PARAM = opaque {};
+const X509_V_OK = 0;
+const SSL_CTRL_SET_TLSEXT_HOSTNAME = 55;
+const TLSEXT_NAMETYPE_host_name = 0;
+extern fn SSL_ctrl(session: *ngx.SSL, cmd: c_int, larg: c_long, parg: ?*anyopaque) c_long;
+extern fn SSL_set1_host(session: *ngx.SSL, host: [*:0]const u8) c_int;
+extern fn SSL_get0_param(session: *ngx.SSL) ?*X509_VERIFY_PARAM;
+extern fn X509_VERIFY_PARAM_set1_ip_asc(param: *X509_VERIFY_PARAM, ip: [*:0]const u8) c_int;
+extern fn SSL_get_verify_result(session: *const ngx.SSL) c_long;
 
 /// Initialize an nginx client TLS context that verifies both the certificate
 /// chain and hostname.  OpenSSL's platform default CA file/directory is used;
@@ -70,6 +84,31 @@ pub fn configure_verified_client(cf: [*c]ngx.ngx_conf_t, client_ssl: [*c]ngx_ssl
 pub fn add_trusted_certificate(cf: [*c]ngx.ngx_conf_t, client_ssl: [*c]ngx_ssl_t, certificate: *ngx_str_t) bool {
     if (client_ssl.*.ctx == null or certificate.len == 0 or certificate.data == null) return false;
     return ngx_ssl_trusted_certificate(cf, client_ssl, certificate, 100) == core.NGX_OK;
+}
+
+/// Set the expected certificate identity before the handshake. Only DNS names
+/// are sent as SNI, even when the connection uses a resolved IP address.
+pub fn create_verified_client_connection(client_ssl: [*c]ngx_ssl_t, c: [*c]core.ngx_connection_t, name: []const u8) bool {
+    var text: [256]u8 = undefined;
+    if (name.len == 0 or name.len >= text.len or std.mem.indexOfScalar(u8, name, 0) != null) return false;
+    if (ngx_ssl_create_connection(client_ssl, c, NGX_SSL_CLIENT) != core.NGX_OK) return false;
+    const session = c.*.ssl.*.connection orelse return false;
+    @memcpy(text[0..name.len], name);
+    text[name.len] = 0;
+    const z = text[0..name.len :0];
+    if (core.IpAddress.parse(name) != null) {
+        const param = SSL_get0_param(session) orelse return false;
+        return X509_VERIFY_PARAM_set1_ip_asc(param, z.ptr) == 1;
+    }
+    // OpenSSL's SSL_set_tlsext_host_name macro expands to SSL_ctrl.
+    return SSL_set1_host(session, z.ptr) == 1 and
+        SSL_ctrl(session, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, z.ptr) == 1;
+}
+
+pub fn client_handshake_verified(c: [*c]core.ngx_connection_t) bool {
+    if (c.*.ssl == null or !c.*.ssl.*.flags.handshaked) return false;
+    const session = c.*.ssl.*.connection orelse return false;
+    return SSL_get_verify_result(session) == X509_V_OK;
 }
 
 pub const RAND_bytes = ngx.RAND_bytes;
