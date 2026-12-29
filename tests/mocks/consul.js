@@ -1,30 +1,7 @@
-import { spawnSync } from "bun";
 /**
  * Mock Consul HTTP API server
  * Supports service discovery, health checks, and KV store
  */
-
-
-function killStaleListeners(port) {
-  try {
-    const ss = spawnSync(["ss", "-ltnp", `sport = :${port}`], {
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    const raw = ss.stdout;
-    const text = raw == null
-      ? ""
-      : typeof raw === "string"
-        ? raw
-        : Buffer.from(raw).toString();
-    for (const match of text.matchAll(/pid=(\d+)/g)) {
-      const pid = Number(match[1]);
-      if (pid > 0 && pid !== process.pid) {
-        try { process.kill(pid, "SIGKILL"); } catch {}
-      }
-    }
-  } catch {}
-}
 
 export class ConsulMock {
   constructor(port = 8500) {
@@ -39,8 +16,8 @@ export class ConsulMock {
   }
 
   start() {
-    killStaleListeners(this.port);
     this.server = Bun.serve({
+      hostname: "127.0.0.1",
       port: this.port,
       fetch: (req) => this.handleRequest(req),
     });

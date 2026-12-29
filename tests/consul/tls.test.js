@@ -32,13 +32,13 @@ http {
   variables_hash_bucket_size 128;
   server {
     listen 8888;
-    location /trusted { ${catalog} ${trust} ${identity} }
-    location /untrusted { ${catalog} ${identity} }
-    location /mismatch { ${catalog} ${trust} consul_tls_name wrong.test; }
-    location /timeout { ${catalog} ${trust} ${identity} consul_read_timeout 75ms; consul_token slow; }
+    location /trusted { @CATALOG@ ${trust} ${identity} }
+    location /untrusted { @CATALOG@ ${identity} }
+    location /mismatch { @CATALOG@ ${trust} consul_tls_name wrong.test; }
+    location /timeout { @CATALOG@ ${trust} ${identity} consul_read_timeout 75ms; consul_token slow; }
   }
 }`);
-    await startNginz(file, "consul");
+    await startNginz(file, "consul", { CATALOG: catalog });
     const get = path => fetch(TEST_URL + path, { headers: { Connection: "close" } });
     const ok = await get("/trusted");
     expect(ok.status).toBe(200);

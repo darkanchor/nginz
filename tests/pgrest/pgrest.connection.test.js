@@ -1,5 +1,6 @@
-import { afterAll, describe, expect, test } from "bun:test";
-import { cleanupRuntime, startNginz, stopNginz, TEST_URL } from "../harness.js";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { resolve } from "node:path";
+import { fixturePort, cleanupRuntime, startNginz, stopNginz, TEST_URL } from "../harness.js";
 import { createPostgresMock } from "./mock.js";
 
 const MODULE = "pgrest";
@@ -7,16 +8,15 @@ const MODULE = "pgrest";
 let resetPgMock;
 let dnsErrorMock;
 
-async function runConnectionCase(configName, path = "/api/users") {
-  await startNginz(`tests/${MODULE}/${configName}`, MODULE);
+async function runConnectionCase(configPath, variables) {
   try {
-    return await fetchClose(`${TEST_URL}${path}`);
+    await startNginz(resolve(import.meta.dir, configPath), MODULE, variables);
+    return await fetchClose(`${TEST_URL}/api/users`);
   } finally {
     await stopNginz();
     cleanupRuntime(MODULE);
   }
 }
-
 
 // Always close the connection: nginx closes after some non-2xx module responses
 // and Bun's keep-alive pool can race the FIN into the next test's fetch.
@@ -26,13 +26,15 @@ function fetchClose(url, init = {}) {
 }
 
 describe("pgrest connection error handling", () => {
-  resetPgMock = createPostgresMock(15434);
-  resetPgMock.setQueryHandler(/^SELECT \* FROM users$/, () => ({ close: true }));
+  beforeAll(() => {
+    resetPgMock = createPostgresMock(fixturePort(15434));
+    resetPgMock.setQueryHandler(/^SELECT \* FROM users$/, () => ({ close: true }));
 
-  // A separate mock on port 15437 that sends a startup error simulating DNS failure.
-  // Uses hostaddr=127.0.0.1 (no real DNS) to avoid blocking the nginx worker.
-  dnsErrorMock = createPostgresMock(15437);
-  dnsErrorMock.connectionError = "could not translate host name \"does-not-resolve\" to address: Name or service not known";
+    // A separate mock that sends a startup error simulating DNS failure.
+    // Uses hostaddr=127.0.0.1 (no real DNS) to avoid blocking the nginx worker.
+    dnsErrorMock = createPostgresMock(fixturePort(15437));
+    dnsErrorMock.connectionError = "could not translate host name \"does-not-resolve\" to address: Name or service not known";
+  });
 
   afterAll(() => {
     if (resetPgMock) resetPgMock.stop();
@@ -53,9 +55,21 @@ describe("pgrest connection error handling", () => {
   });
 
   test("connection timeout returns 504", async () => {
-    const res = await runConnectionCase("nginx.connection.timeout.conf");
-    expect(res.status).toBe(504);
-    expect(await res.json()).toEqual({ message: "PostgreSQL connection timed out" });
+    // Leave startup unanswered so pgrest_timeout fires regardless of network routing.
+    let receivedStartup = false;
+    const listener = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: { data() { receivedStartup = true; } },
+    });
+    try {
+      const res = await runConnectionCase("nginx.connection.timeout.conf", { PGPORT: listener.port });
+      expect(receivedStartup).toBe(true);
+      expect(res.status).toBe(504);
+      expect(await res.json()).toEqual({ message: "PostgreSQL connection timed out" });
+    } finally {
+      listener.stop(true);
+    }
   }, 15000);
 
   test("connection reset mid-query returns 503", async () => {

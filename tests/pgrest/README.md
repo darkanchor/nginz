@@ -59,6 +59,10 @@ are announced once per suite and counted as skipped tests, so test results show
 which integration coverage actually ran. Cleanup handles partial setup without
 reading logs or deleting resources that were never created.
 
+Connection-error tests use loopback only. A bound, non-listening TCP socket
+produces a real connection refusal. A silent listener stalls PostgreSQL
+startup until the configured pgrest timer expires.
+
 Test files stay inside the project. Generated configurations, logs and request
 bodies use temporary runtime directories and are deleted during teardown,
 including after failures. Set `KEEP_LOGS=1` to preserve runtime directories,

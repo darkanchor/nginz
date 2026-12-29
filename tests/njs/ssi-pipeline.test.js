@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import { createPostgresMock } from "../pgrest/mock.js";
 import {
+  TEST_PORT_NUM,
   startNginz,
   stopNginz,
   cleanupRuntime,
@@ -52,7 +53,7 @@ async function runKeepAlive(port) {
       return null;
     }
     
-    sock.connect(port, "localhost", () => {
+    sock.connect(port, "127.0.0.1", () => {
       sock.write(req);
       reqCount++;
     });
@@ -96,7 +97,7 @@ describe("ssi keepalive raw", () => {
   });
 
   test("3 SSI requests on one keepalive TCP connection", async () => {
-    const port = 8888;
+    const port = TEST_PORT_NUM;
     const { results, leftover } = await runKeepAlive(port);
     expect(results.length).toBe(3);
     results.forEach(r => expect(r.body).toContain("Alice"));

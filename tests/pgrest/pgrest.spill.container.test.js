@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { dockerCommand } from '../docker.js';
 import {postgresFixture,pgContainer,adminArgs,explainSkip} from './container-fixture.js';
 import {postgrestFixture,postgrestContainerArgs} from './postgrest-fixture.js';
+import { reserveRefusedPort } from '../refused-port.js';
 import {createTempDir,cleanupTempDir} from './runtime.js';
 
 const pg = pgContainer;
@@ -21,7 +22,7 @@ const id = 'spill_' + randomBytes(5).toString('hex');
 const secret = randomBytes(32).toString('hex'), password = randomBytes(24).toString('hex');
 const binary = fileURLToPath(new URL('../../zig-out/bin/nginz', import.meta.url));
 const lit = x => "'" + String(x).replaceAll("'", "''") + "'";
-let runtime, port, backendPort, downPort, nginz, nginzClosed, gateProcess, postgrestId, created = false, roleCreated = false;
+let runtime, port, backendPort, downSocket, nginz, nginzClosed, gateProcess, postgrestId, created = false, roleCreated = false;
 const pending = new Set();
 function docker(args, input, encoding = 'utf8') {
     const [command, ...prefix] = dockerCommand();
@@ -113,7 +114,7 @@ function config() {
     client_body_temp_path ${runtime}/body; proxy_temp_path ${runtime}/proxy; fastcgi_temp_path ${runtime}/fastcgi; uwsgi_temp_path ${runtime}/uwsgi; scgi_temp_path ${runtime}/scgi;
     server { listen 127.0.0.1:${port}; http2 on; ${locations}
     location @backup { ${guard()} proxy_pass http://${backupAuthority()}; proxy_next_upstream off; proxy_intercept_errors off; proxy_read_timeout 4s; add_header X-Spill-Backend postgrest always; }
-    location @down { proxy_pass http://127.0.0.1:${downPort}; proxy_next_upstream off; add_header X-Spill-Backend down always; }
+    location @down { proxy_pass http://127.0.0.1:${downSocket.port}; proxy_next_upstream off; add_header X-Spill-Backend down always; }
     location @loop { ${native()} pgrest_pool_fallback @backup; }
     location = /njs { js_content fixture.call; }
     location = /ssi { ssi on; ssi_types *; default_type text/html; echozn "before<!--# include virtual='/api/rpc/read' -->after"; }
@@ -123,7 +124,8 @@ function config() {
 describe.skipIf(Boolean(fixture.skip))('native delayed spill to PostgREST 16.4', () => {
 beforeAll(async () => {
     runtime=createTempDir('spill');
-    [port, backendPort, downPort] = await Promise.all([freePort(),freePort(),freePort()]);
+    downSocket = reserveRefusedPort();
+    [port, backendPort] = await Promise.all([freePort(),freePort()]);
     sql(`CREATE ROLE ${id} LOGIN PASSWORD ${lit(password)}`,'postgres'); roleCreated = true;
     sql(`CREATE DATABASE ${id}`,'postgres'); created = true;
     sql(`CREATE SCHEMA spill AUTHORIZATION ${id}; SET ROLE ${id};
@@ -149,6 +151,7 @@ beforeAll(async () => {
 },30000);
 afterEach(async()=>{for(const r of pending)r.destroy(Error('test cleanup'));await release();},10000);
 afterAll(async()=>{
+    downSocket?.close();
     const failures=[];
     try {for(const r of pending)r.destroy();await release();}catch(e){failures.push(e);}
     try {

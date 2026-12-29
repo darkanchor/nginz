@@ -1,7 +1,9 @@
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import { checkBothWorkers } from "../two-workers.js";
-import { readFileSync, existsSync, rmSync, writeFileSync } from "fs";
+import { readFileSync, existsSync, writeFileSync } from "fs";
 import {
+  fixturePort,
+  runtimeDir,
   startNginz,
   reloadNginz,
   stopNginz,
@@ -13,8 +15,12 @@ import {
 } from "../harness.js";
 
 const MODULE = "dynamic-upstreams";
-const REFRESH_SOURCE_FILE = "/tmp/nginz-dynamic-upstreams-source.json";
-const CONSUL_LIVENESS_SOURCE_FILE = "/tmp/nginz-dynamic-upstreams-consul-liveness.json";
+const peer1 = `127.0.0.1:${MOCK_PORTS.HTTP_UPSTREAM_1}`;
+const peer2 = `127.0.0.1:${MOCK_PORTS.HTTP_UPSTREAM_2}`;
+const peer3 = `127.0.0.1:${fixturePort(19004)}`;
+const peer4 = `127.0.0.1:${fixturePort(19005)}`;
+let refreshSourceFile;
+let consulLivenessSourceFile;
 
 async function getWorkerEvents(channel = "upstreams", since = null) {
   const params = new URLSearchParams({ channel });
@@ -132,8 +138,8 @@ describe("dynamic-upstreams Phase 2 — snapshot replacement", () => {
   test("PUT activates a new peer snapshot", async () => {
     const payload = {
       peers: [
-        { address: "127.0.0.1:19002", weight: 2 },
-        { address: "127.0.0.1:19003", weight: 1 },
+        { address: peer1, weight: 2 },
+        { address: peer2, weight: 1 },
       ],
     };
     const res = await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
@@ -149,7 +155,7 @@ describe("dynamic-upstreams Phase 2 — snapshot replacement", () => {
   });
 
   test("GET returns active snapshot after PUT", async () => {
-    const put_payload = { peers: [{ address: "127.0.0.1:19004", weight: 1 }] };
+    const put_payload = { peers: [{ address: peer3, weight: 1 }] };
     await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -161,7 +167,7 @@ describe("dynamic-upstreams Phase 2 — snapshot replacement", () => {
     const body = await get_res.json();
     expect(body.generation).toBeGreaterThan(0);
     expect(body.peers.length).toBe(1);
-    expect(body.peers[0].address).toBe("127.0.0.1:19004");
+    expect(body.peers[0].address).toBe(peer3);
   });
 
   test("PUT with invalid JSON returns 400 and preserves snapshot", async () => {
@@ -169,7 +175,7 @@ describe("dynamic-upstreams Phase 2 — snapshot replacement", () => {
     await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ peers: [{ address: "127.0.0.1:19002", weight: 1 }] }),
+      body: JSON.stringify({ peers: [{ address: peer1, weight: 1 }] }),
     });
     const before = await (await fetchClose(`${TEST_URL}/dynamic-upstreams`)).json();
 
@@ -213,8 +219,8 @@ describe("dynamic-upstreams Phase 2 — snapshot replacement", () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         peers: [
-          { address: "127.0.0.1:19002", weight: 1 },
-          { address: "127.0.0.1:19002", weight: 2 },
+          { address: peer1, weight: 1 },
+          { address: peer1, weight: 2 },
         ],
       }),
     });
@@ -227,14 +233,14 @@ describe("dynamic-upstreams Phase 2 — snapshot replacement", () => {
 
   test("rapid successive PUT snapshots remain coherent to concurrent readers", async () => {
     const payloads = [
-      { peers: [{ address: "127.0.0.1:19002", weight: 1 }] },
+      { peers: [{ address: peer1, weight: 1 }] },
       {
         peers: [
-          { address: "127.0.0.1:19002", weight: 2 },
-          { address: "127.0.0.1:19003", weight: 1 },
+          { address: peer1, weight: 2 },
+          { address: peer2, weight: 1 },
         ],
       },
-      { peers: [{ address: "127.0.0.1:19003", weight: 1 }] },
+      { peers: [{ address: peer2, weight: 1 }] },
     ];
 
     const reader = (async () => {
@@ -262,12 +268,12 @@ describe("dynamic-upstreams Phase 2 — snapshot replacement", () => {
     await reader;
 
     const final = await (await fetchClose(`${TEST_URL}/dynamic-upstreams`)).json();
-    expect(final.peers).toEqual([{ address: "127.0.0.1:19003", weight: 1 }]);
+    expect(final.peers).toEqual([{ address: peer2, weight: 1 }]);
   });
 
   test("PUT accepts a temp-file-spilled JSON snapshot body", async () => {
     const payload = `${JSON.stringify({
-      peers: [{ address: "127.0.0.1:19004", weight: 1 }],
+      peers: [{ address: peer3, weight: 1 }],
     })}${" ".repeat(8192)}`;
 
     const res = await fetchClose(`${TEST_URL}/dynamic-upstreams-spill`, {
@@ -281,7 +287,7 @@ describe("dynamic-upstreams Phase 2 — snapshot replacement", () => {
     expect(body.status).toBe("ok");
 
     const state = await (await fetchClose(`${TEST_URL}/dynamic-upstreams-spill`)).json();
-    expect(state.peers).toEqual([{ address: "127.0.0.1:19004", weight: 1 }]);
+    expect(state.peers).toEqual([{ address: peer3, weight: 1 }]);
   });
 });
 
@@ -307,7 +313,7 @@ describe("dynamic-upstreams Phase 3 — operational fields and worker-events fan
   test("PUT without application/json content-type returns 415 and records last error", async () => {
     const res = await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PUT",
-      body: JSON.stringify({ peers: [{ address: "127.0.0.1:19002" }] }),
+      body: JSON.stringify({ peers: [{ address: peer1 }] }),
     });
     expect(res.status).toBe(415);
 
@@ -325,8 +331,8 @@ describe("dynamic-upstreams Phase 3 — operational fields and worker-events fan
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         peers: [
-          { address: "127.0.0.1:19002", weight: 2 },
-          { address: "127.0.0.1:19003", weight: 1 },
+          { address: peer1, weight: 2 },
+          { address: peer2, weight: 1 },
         ],
       }),
     });
@@ -376,9 +382,10 @@ describe("dynamic-upstreams Phase 3 — operational fields and worker-events fan
 
 describe("dynamic-upstreams Phase 3 — static source polling", () => {
   beforeAll(async () => {
+    refreshSourceFile = `${runtimeDir(MODULE)}/source.json`;
     writeFileSync(
-      REFRESH_SOURCE_FILE,
-      JSON.stringify({ peers: [{ address: "127.0.0.1:19002", weight: 1 }] }),
+      refreshSourceFile,
+      JSON.stringify({ peers: [{ address: peer1, weight: 1 }] }),
     );
     await startNginz(`tests/${MODULE}/nginx-refresh.conf`, MODULE);
   });
@@ -386,21 +393,18 @@ describe("dynamic-upstreams Phase 3 — static source polling", () => {
   afterAll(async () => {
     await stopNginz();
     cleanupRuntime(MODULE);
-    if (existsSync(REFRESH_SOURCE_FILE)) {
-      rmSync(REFRESH_SOURCE_FILE);
-    }
   });
 
   test("timer-driven refresh activates the file snapshot and does not churn unchanged generations", async () => {
     const state = await waitForDynamicState((body) => body.generation > 0);
     expect(state.peers).toHaveLength(1);
-    expect(state.peers[0].address).toBe("127.0.0.1:19002");
+    expect(state.peers[0].address).toBe(peer1);
     expect(state.last_success_at_msec).toBeGreaterThan(0);
 
     await Bun.sleep(400);
     const after = await (await fetchClose(`${TEST_URL}/dynamic-upstreams`)).json();
     expect(after.generation).toBe(state.generation);
-    expect(after.peers[0].address).toBe("127.0.0.1:19002");
+    expect(after.peers[0].address).toBe(peer1);
   });
 
   test("changing the source file activates a new generation and emits a worker-events notification", async () => {
@@ -408,18 +412,18 @@ describe("dynamic-upstreams Phase 3 — static source polling", () => {
     const beforeEvents = await getWorkerEvents();
 
     writeFileSync(
-      REFRESH_SOURCE_FILE,
+      refreshSourceFile,
       JSON.stringify({
         peers: [
-          { address: "127.0.0.1:19003", weight: 2 },
-          { address: "127.0.0.1:19002", weight: 1 },
+          { address: peer2, weight: 2 },
+          { address: peer1, weight: 1 },
         ],
       }),
     );
 
     const state = await waitForDynamicState((body) => body.generation > beforeState.generation);
     expect(state.peers).toHaveLength(2);
-    expect(state.peers[0].address).toBe("127.0.0.1:19003");
+    expect(state.peers[0].address).toBe(peer2);
 
     const events = await waitForWorkerEvents(
       (snapshot) => snapshot.events.length >= 1,
@@ -438,7 +442,7 @@ describe("dynamic-upstreams Phase 3 — static source polling", () => {
 
   test("invalid source JSON preserves the last good snapshot and records the refresh error", async () => {
     const before = await (await fetchClose(`${TEST_URL}/dynamic-upstreams`)).json();
-    writeFileSync(REFRESH_SOURCE_FILE, "{bad-json");
+    writeFileSync(refreshSourceFile, "{bad-json");
 
     const after = await waitForDynamicState(
       (body) =>
@@ -452,7 +456,7 @@ describe("dynamic-upstreams Phase 3 — static source polling", () => {
 
   test("invalid source file emits refresh_failed event with error_code", async () => {
     const beforeEvents = await getWorkerEvents();
-    writeFileSync(REFRESH_SOURCE_FILE, "{bad-json");
+    writeFileSync(refreshSourceFile, "{bad-json");
 
     const events = await waitForWorkerEvents(
       (snapshot) => snapshot.events.some((e) => e.type === "refresh_failed"),
@@ -499,8 +503,8 @@ describe("dynamic-upstreams Phase 3 — health-aware activation", () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         peers: [
-          { address: "127.0.0.1:19002", weight: 1 },
-          { address: "127.0.0.1:19003", weight: 1 },
+          { address: peer1, weight: 1 },
+          { address: peer2, weight: 1 },
         ],
       }),
     });
@@ -508,7 +512,7 @@ describe("dynamic-upstreams Phase 3 — health-aware activation", () => {
 
     const body = await (await fetchClose(`${TEST_URL}/dynamic-upstreams`)).json();
     expect(body.peer_count).toBe(1);
-    expect(body.peers).toEqual([{ address: "127.0.0.1:19002", weight: 1 }]);
+    expect(body.peers).toEqual([{ address: peer1, weight: 1 }]);
     expect(body.last_error_code).toBe(0);
   });
 
@@ -521,8 +525,8 @@ describe("dynamic-upstreams Phase 3 — health-aware activation", () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         peers: [
-          { address: "127.0.0.1:19002", weight: 1 },
-          { address: "127.0.0.1:19003", weight: 1 },
+          { address: peer1, weight: 1 },
+          { address: peer2, weight: 1 },
         ],
       }),
     });
@@ -530,8 +534,8 @@ describe("dynamic-upstreams Phase 3 — health-aware activation", () => {
 
     const body = await waitForDynamicState((state) => state.peer_count === 2, 2000);
     expect(body.peers).toEqual([
-      { address: "127.0.0.1:19002", weight: 1 },
-      { address: "127.0.0.1:19003", weight: 1 },
+      { address: peer1, weight: 1 },
+      { address: peer2, weight: 1 },
     ]);
   });
 });
@@ -540,14 +544,15 @@ describe("dynamic-upstreams Phase 3 — consul source", () => {
   let consulMock;
 
   beforeAll(async () => {
+    consulLivenessSourceFile = `${runtimeDir(MODULE)}/consul-liveness.json`;
     writeFileSync(
-      CONSUL_LIVENESS_SOURCE_FILE,
-      JSON.stringify({ peers: [{ address: "127.0.0.1:19002", weight: 1 }] }),
+      consulLivenessSourceFile,
+      JSON.stringify({ peers: [{ address: peer1, weight: 1 }] }),
     );
     consulMock = createConsulMock(MOCK_PORTS.CONSUL);
     consulMock.addService("api-backend", [
-      { id: "api-1", address: "127.0.0.1", port: 19002, tags: ["primary"] },
-      { id: "api-2", address: "127.0.0.1", port: 19003, tags: ["primary"] },
+      { id: "api-1", address: "127.0.0.1", port: MOCK_PORTS.HTTP_UPSTREAM_1, tags: ["primary"] },
+      { id: "api-2", address: "127.0.0.1", port: MOCK_PORTS.HTTP_UPSTREAM_2, tags: ["primary"] },
     ]);
 
     await startNginz(`tests/${MODULE}/nginx-consul.conf`, MODULE);
@@ -559,9 +564,6 @@ describe("dynamic-upstreams Phase 3 — consul source", () => {
     await stopNginz();
     consulMock.stop();
     cleanupRuntime(MODULE);
-    if (existsSync(CONSUL_LIVENESS_SOURCE_FILE)) {
-      rmSync(CONSUL_LIVENESS_SOURCE_FILE);
-    }
   });
 
   test("consul source populates upstream from service catalog", async () => {
@@ -569,8 +571,8 @@ describe("dynamic-upstreams Phase 3 — consul source", () => {
     expect(body.source).toBe("consul");
     expect(body.generation).toBeGreaterThan(0);
     expect(body.last_error_code).toBe(0);
-    expect(body.peers).toContainEqual({ address: "127.0.0.1:19002", weight: 1 });
-    expect(body.peers).toContainEqual({ address: "127.0.0.1:19003", weight: 1 });
+    expect(body.peers).toContainEqual({ address: peer1, weight: 1 });
+    expect(body.peers).toContainEqual({ address: peer2, weight: 1 });
   });
 
   test("consul source forwards tag, dc, and token metadata to the health query", async () => {
@@ -606,11 +608,11 @@ describe("dynamic-upstreams Phase 3 — consul source", () => {
     // Remove one service from consul
     consulMock.clearServices();
     consulMock.addService("api-backend", [
-      { id: "api-1", address: "127.0.0.1", port: 19002, tags: ["primary"] },
+      { id: "api-1", address: "127.0.0.1", port: MOCK_PORTS.HTTP_UPSTREAM_1, tags: ["primary"] },
     ]);
 
     const body = await waitForDynamicState((s) => s.peer_count === 1, 3000);
-    expect(body.peers).toEqual([{ address: "127.0.0.1:19002", weight: 1 }]);
+    expect(body.peers).toEqual([{ address: peer1, weight: 1 }]);
   });
 
   test("unchanged consul membership is a no-op refresh", async () => {
@@ -637,16 +639,16 @@ describe("dynamic-upstreams Phase 3 — consul source", () => {
     consulMock.setHealthBehavior({ delayMs: 6000 });
 
     writeFileSync(
-      CONSUL_LIVENESS_SOURCE_FILE,
-      JSON.stringify({ peers: [{ address: "127.0.0.1:19003", weight: 1 }] }),
+      consulLivenessSourceFile,
+      JSON.stringify({ peers: [{ address: peer2, weight: 1 }] }),
     );
 
     const staticBody = await waitForDynamicRouteState(
       "/dynamic-upstreams-static",
-      (s) => s.generation > beforeStatic.generation && s.peers[0]?.address === "127.0.0.1:19003",
+      (s) => s.generation > beforeStatic.generation && s.peers[0]?.address === peer2,
       3000,
     );
-    expect(staticBody.peers).toEqual([{ address: "127.0.0.1:19003", weight: 1 }]);
+    expect(staticBody.peers).toEqual([{ address: peer2, weight: 1 }]);
 
     consulMock.clearHealthBehavior();
     await waitForDynamicState((s) => s.peer_count === 1 && s.last_error_code === 0, 7000);
@@ -683,7 +685,7 @@ describe("dynamic-upstreams Phase 3 — consul source", () => {
 
     consulMock = createConsulMock(MOCK_PORTS.CONSUL);
     consulMock.addService("api-backend", [
-      { id: "api-1", address: "127.0.0.1", port: 19002, tags: ["primary"] },
+      { id: "api-1", address: "127.0.0.1", port: MOCK_PORTS.HTTP_UPSTREAM_1, tags: ["primary"] },
     ]);
     await waitForDynamicState((s) => s.peer_count === 1 && s.last_error_code === 0, 4000);
   });
@@ -716,18 +718,16 @@ describe("dynamic-upstreams Phase 3 — consul source", () => {
 });
 
 describe("dynamic-upstreams Phase 4 — cold-start journal persistence", () => {
-  const JOURNAL_PATH = "/tmp/nginz-journal-test.json";
+  let journalPath;
 
   beforeAll(async () => {
-    // Remove any stale journal before first run
-    try { const { unlinkSync } = await import("fs"); unlinkSync(JOURNAL_PATH); } catch {}
+    journalPath = `${runtimeDir(MODULE)}/journal.json`;
     await startNginz(`tests/${MODULE}/nginx-journal.conf`, MODULE);
   });
 
   afterAll(async () => {
     await stopNginz();
     cleanupRuntime(MODULE);
-    try { const { unlinkSync } = await import("fs"); unlinkSync(JOURNAL_PATH); } catch {}
   });
 
   test("GET response includes restored_from_journal and restore_error_code fields", async () => {
@@ -744,8 +744,8 @@ describe("dynamic-upstreams Phase 4 — cold-start journal persistence", () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         peers: [
-          { address: "127.0.0.1:19002", weight: 2 },
-          { address: "127.0.0.1:19003", weight: 1 },
+          { address: peer1, weight: 2 },
+          { address: peer2, weight: 1 },
         ],
       }),
     });
@@ -753,10 +753,10 @@ describe("dynamic-upstreams Phase 4 — cold-start journal persistence", () => {
 
     // Journal is written synchronously after activation
     await Bun.sleep(100);
-    expect(existsSync(JOURNAL_PATH)).toBe(true);
+    expect(existsSync(journalPath)).toBe(true);
 
     const { readFileSync } = await import("fs");
-    const journal = JSON.parse(readFileSync(JOURNAL_PATH, "utf8"));
+    const journal = JSON.parse(readFileSync(journalPath, "utf8"));
     expect(journal.schema).toBe(1);
     expect(journal.target).toBe("api_backend");
     expect(journal.source).toBe("static");
@@ -764,7 +764,7 @@ describe("dynamic-upstreams Phase 4 — cold-start journal persistence", () => {
     expect(journal.generation).toBeGreaterThan(0);
     expect(Array.isArray(journal.peers)).toBe(true);
     expect(journal.peers).toHaveLength(2);
-    expect(journal.peers[0].address).toBe("127.0.0.1:19002");
+    expect(journal.peers[0].address).toBe(peer1);
     expect(journal.peers[0].weight).toBe(2);
   });
 
@@ -773,7 +773,7 @@ describe("dynamic-upstreams Phase 4 — cold-start journal persistence", () => {
     const putRes = await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ peers: [{ address: "127.0.0.1:19002", weight: 3 }] }),
+      body: JSON.stringify({ peers: [{ address: peer1, weight: 3 }] }),
     });
     expect(putRes.status).toBe(200);
     const putBody = await putRes.json();
@@ -787,7 +787,7 @@ describe("dynamic-upstreams Phase 4 — cold-start journal persistence", () => {
     // Active snapshot should be restored immediately, before any PUT or timer
     const state = await waitForDynamicState((s) => s.peer_count > 0, 4000);
     expect(state.peer_count).toBe(1);
-    expect(state.peers[0].address).toBe("127.0.0.1:19002");
+    expect(state.peers[0].address).toBe(peer1);
     expect(state.restored_from_journal).toBe(true);
     expect(state.restore_error_code).toBe(0);
     // The restored generation is a new local generation, not necessarily equal to journaledGen
@@ -815,7 +815,7 @@ describe("dynamic-upstreams Phase 4 — cold-start journal persistence", () => {
 
   test("corrupt journal is non-fatal: nginx starts with restore_error_code set", async () => {
     const { writeFileSync } = await import("fs");
-    writeFileSync(JOURNAL_PATH, "{bad-json");
+    writeFileSync(journalPath, "{bad-json");
 
     await stopNginz();
     await startNginz(`tests/${MODULE}/nginx-journal.conf`, MODULE);
@@ -848,19 +848,19 @@ describe("dynamic-upstreams Phase 5 — per-peer drain API", () => {
     await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ peers: [{ address: "127.0.0.1:19002", weight: 1 }] }),
+      body: JSON.stringify({ peers: [{ address: peer1, weight: 1 }] }),
     });
 
     const res = await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ drain: "127.0.0.1:19002" }),
+      body: JSON.stringify({ drain: peer1 }),
     });
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.status).toBe("ok");
     expect(body.action).toBe("drain");
-    expect(body.address).toBe("127.0.0.1:19002");
+    expect(body.address).toBe(peer1);
     expect(body.drain_count).toBe(1);
 
     // GET reflects the updated drain_count
@@ -873,7 +873,7 @@ describe("dynamic-upstreams Phase 5 — per-peer drain API", () => {
     const res = await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ drain: "127.0.0.1:19002" }),
+      body: JSON.stringify({ drain: peer1 }),
     });
     expect(res.status).toBe(200);
 
@@ -886,7 +886,7 @@ describe("dynamic-upstreams Phase 5 — per-peer drain API", () => {
     const ev = events.events.find((event) => event.type === "peer_draining");
     const payload = JSON.parse(ev.payload);
     expect(payload.target).toBe("api_backend");
-    expect(payload.address).toBe("127.0.0.1:19002");
+    expect(payload.address).toBe(peer1);
     expect(payload.drain_count).toBeGreaterThanOrEqual(1);
   });
 
@@ -894,7 +894,7 @@ describe("dynamic-upstreams Phase 5 — per-peer drain API", () => {
     const res = await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ drain: "127.0.0.1:19002" }),
+      body: JSON.stringify({ drain: peer1 }),
     });
     expect(res.status).toBe(200);
     const body = await res.json();
@@ -906,7 +906,7 @@ describe("dynamic-upstreams Phase 5 — per-peer drain API", () => {
     const res = await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ undrain: "127.0.0.1:19002" }),
+      body: JSON.stringify({ undrain: peer1 }),
     });
     expect(res.status).toBe(200);
     const body = await res.json();
@@ -926,7 +926,7 @@ describe("dynamic-upstreams Phase 5 — per-peer drain API", () => {
     const ev = events.events.find((event) => event.type === "peer_undrained");
     const payload = JSON.parse(ev.payload);
     expect(payload.target).toBe("api_backend");
-    expect(payload.address).toBe("127.0.0.1:19002");
+    expect(payload.address).toBe(peer1);
     expect(payload.drain_count).toBe(0);
   });
 
@@ -934,7 +934,7 @@ describe("dynamic-upstreams Phase 5 — per-peer drain API", () => {
     const res = await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ undrain: "127.0.0.1:19002" }),
+      body: JSON.stringify({ undrain: peer1 }),
     });
     expect(res.status).toBe(200);
     const body = await res.json();
@@ -955,8 +955,8 @@ describe("dynamic-upstreams Phase 5 — per-peer drain API", () => {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        drain: "127.0.0.1:19002",
-        undrain: "127.0.0.1:19002",
+        drain: peer1,
+        undrain: peer1,
       }),
     });
     expect(res.status).toBe(400);
@@ -992,7 +992,7 @@ describe("dynamic-upstreams Phase 5 — per-peer drain API", () => {
   test("PATCH rejects missing Content-Type", async () => {
     const res = await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PATCH",
-      body: JSON.stringify({ drain: "127.0.0.1:19002" }),
+      body: JSON.stringify({ drain: peer1 }),
     });
     expect(res.status).toBe(415);
   });
@@ -1014,8 +1014,8 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         peers: [
-          { address: "127.0.0.1:19002", weight: 1 },
-          { address: "127.0.0.1:19003", weight: 2 },
+          { address: peer1, weight: 1 },
+          { address: peer2, weight: 2 },
         ],
       }),
     });
@@ -1026,8 +1026,8 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         add: [
-          { address: "127.0.0.1:19004", weight: 3 },
-          { address: "127.0.0.1:19005", weight: 4 },
+          { address: peer3, weight: 3 },
+          { address: peer4, weight: 4 },
         ],
       }),
     });
@@ -1042,10 +1042,10 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
 
     const state = await (await fetchClose(`${TEST_URL}/dynamic-upstreams`)).json();
     expect(state.peers.map((peer) => peer.address)).toEqual([
-      "127.0.0.1:19002",
-      "127.0.0.1:19003",
-      "127.0.0.1:19004",
-      "127.0.0.1:19005",
+      peer1,
+      peer2,
+      peer3,
+      peer4,
     ]);
     expect(state.peers.map((peer) => peer.weight)).toEqual([1, 2, 3, 4]);
   });
@@ -1056,8 +1056,8 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         peers: [
-          { address: "127.0.0.1:19002", weight: 1 },
-          { address: "127.0.0.1:19003", weight: 2 },
+          { address: peer1, weight: 1 },
+          { address: peer2, weight: 2 },
         ],
       }),
     });
@@ -1068,8 +1068,8 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
       body: JSON.stringify({
         replace: [
           {
-            current: "127.0.0.1:19003",
-            address: "127.0.0.1:19004",
+            current: peer2,
+            address: peer3,
             weight: 5,
           },
         ],
@@ -1084,8 +1084,8 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
 
     const state = await (await fetchClose(`${TEST_URL}/dynamic-upstreams`)).json();
     expect(state.peers.map((peer) => peer.address)).toEqual([
-      "127.0.0.1:19002",
-      "127.0.0.1:19004",
+      peer1,
+      peer3,
     ]);
     expect(state.peers.map((peer) => peer.weight)).toEqual([1, 5]);
   });
@@ -1096,9 +1096,9 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         peers: [
-          { address: "127.0.0.1:19002", weight: 1 },
-          { address: "127.0.0.1:19003", weight: 2 },
-          { address: "127.0.0.1:19004", weight: 3 },
+          { address: peer1, weight: 1 },
+          { address: peer2, weight: 2 },
+          { address: peer3, weight: 3 },
         ],
       }),
     });
@@ -1106,7 +1106,7 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
     const res = await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ remove: ["127.0.0.1:19003"] }),
+      body: JSON.stringify({ remove: [peer2] }),
     });
     expect(res.status).toBe(200);
     const body = await res.json();
@@ -1117,8 +1117,8 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
 
     const state = await (await fetchClose(`${TEST_URL}/dynamic-upstreams`)).json();
     expect(state.peers.map((peer) => peer.address)).toEqual([
-      "127.0.0.1:19002",
-      "127.0.0.1:19004",
+      peer1,
+      peer3,
     ]);
   });
 
@@ -1128,8 +1128,8 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         peers: [
-          { address: "127.0.0.1:19002", weight: 1 },
-          { address: "127.0.0.1:19003", weight: 2 },
+          { address: peer1, weight: 1 },
+          { address: peer2, weight: 2 },
         ],
       }),
     });
@@ -1139,7 +1139,7 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        replace: [{ address: "127.0.0.1:19003", weight: 2 }],
+        replace: [{ address: peer2, weight: 2 }],
       }),
     });
     expect(res.status).toBe(200);
@@ -1155,7 +1155,7 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
     await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ peers: [{ address: "127.0.0.1:19002", weight: 1 }] }),
+      body: JSON.stringify({ peers: [{ address: peer1, weight: 1 }] }),
     });
     const before = await (await fetchClose(`${TEST_URL}/dynamic-upstreams`)).json();
 
@@ -1163,8 +1163,8 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        drain: "127.0.0.1:19002",
-        add: [{ address: "127.0.0.1:19003", weight: 1 }],
+        drain: peer1,
+        add: [{ address: peer2, weight: 1 }],
       }),
     });
     expect(res.status).toBe(400);
@@ -1180,8 +1180,8 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         peers: [
-          { address: "127.0.0.1:19002", weight: 1 },
-          { address: "127.0.0.1:19003", weight: 1 },
+          { address: peer1, weight: 1 },
+          { address: peer2, weight: 1 },
         ],
       }),
     });
@@ -1191,7 +1191,7 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        add: [{ address: "127.0.0.1:19003", weight: 9 }],
+        add: [{ address: peer2, weight: 9 }],
       }),
     });
     expect(res.status).toBe(409);
@@ -1207,8 +1207,8 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         peers: [
-          { address: "127.0.0.1:19002", weight: 1 },
-          { address: "127.0.0.1:19003", weight: 1 },
+          { address: peer1, weight: 1 },
+          { address: peer2, weight: 1 },
         ],
       }),
     });
@@ -1218,8 +1218,8 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        remove: ["127.0.0.1:19002"],
-        add: [{ address: "127.0.0.1:19002", weight: 1 }],
+        remove: [peer1],
+        add: [{ address: peer1, weight: 1 }],
       }),
     });
     expect(res.status).toBe(409);
@@ -1235,9 +1235,9 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         peers: [
-          { address: "127.0.0.1:19002", weight: 1 },
-          { address: "127.0.0.1:19003", weight: 1 },
-          { address: "127.0.0.1:19004", weight: 1 },
+          { address: peer1, weight: 1 },
+          { address: peer2, weight: 1 },
+          { address: peer3, weight: 1 },
         ],
       }),
     });
@@ -1247,8 +1247,8 @@ describe("dynamic-upstreams Phase 7 — immutable PATCH membership semantics", (
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        remove: ["127.0.0.1:19002"],
-        replace: [{ current: "127.0.0.1:19003", address: "127.0.0.1:19002", weight: 1 }],
+        remove: [peer1],
+        replace: [{ current: peer2, address: peer1, weight: 1 }],
       }),
     });
     expect(res.status).toBe(409);
@@ -1285,7 +1285,7 @@ describe("dynamic-upstreams Phase 5 — drain state is scoped per upstream", () 
     const patchRes = await fetchClose(`${TEST_URL}/dynamic-upstreams-blue`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ drain: "127.0.0.1:19002" }),
+      body: JSON.stringify({ drain: peer1 }),
     });
     expect(patchRes.status).toBe(200);
 
@@ -1313,7 +1313,7 @@ describe("managed round robin with nginx's default keepalive", () => {
     const res = await fetchClose(`${TEST_URL}/members`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ peers: [{ address: "127.0.0.1:8891" }] }),
+      body: JSON.stringify({ peers: [{ address: `127.0.0.1:${fixturePort(8891)}` }] }),
     });
     expect(res.status).toBe(200);
     expect((await res.json()).generation).toBe(1);

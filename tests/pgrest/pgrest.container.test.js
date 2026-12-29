@@ -204,8 +204,8 @@ describe.skipIf(Boolean(fixture.skip))("pgrest module - real PostgreSQL integrat
     const configPath=join(configDir,'nginx.conf');
     writeFileSync(configPath,readFileSync(`tests/${MODULE}/nginx.container.conf`,'utf8')
       .replaceAll('host=127.0.0.1 port=5432 dbname=nginz_test user=nginz_test password=nginz_test_pass',
-        `host=${fixture.host} port=${fixture.port} dbname=${PG_DB} user=${PG_USER} password=${PG_PASSWORD}`),{mode:0o600});
-    await startNginz(configPath, MODULE);
+        `host=${fixture.host} port=@PGPORT@ dbname=${PG_DB} user=${PG_USER} password=${PG_PASSWORD}`),{mode:0o600});
+    await startNginz(configPath, MODULE, { PGPORT: fixture.port });
   }, 60000);
 
   afterAll(async () => {

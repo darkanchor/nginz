@@ -44,7 +44,7 @@ http {
     location /probe {
       circuit_breaker_threshold 1;
       circuit_breaker_timeout 500;
-      proxy_pass http://127.0.0.1:${backend.port};
+      proxy_pass http://127.0.0.1:@BACKEND_PORT@;
     }
     ${Array.from({ length: 64 }, (_, i) => `location = /b${i} { circuit_breaker_threshold 2; echozn ok; }`).join("\n")}
   }
@@ -82,7 +82,7 @@ http {
   };
   try {
     configure("");
-    const runtime = await startNginz(file, "prometheus");
+    const runtime = await startNginz(file, "prometheus", { BACKEND_PORT: backend.port });
     expect(await scrape()).not.toContain(family);
     await reload("prometheus_outcomes on;");
     const before = await cohorts();

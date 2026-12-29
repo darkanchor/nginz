@@ -5,7 +5,7 @@ import { resolve, join } from 'node:path';
 import http from 'node:http';
 import net from 'node:net';
 import { createCipheriv, createHash, randomBytes } from 'node:crypto';
-import { startNginz, stopNginz, cleanupRuntime, TEST_URL } from '../harness.js';
+import { fixturePort, TEST_PORT_NUM, startNginz, stopNginz, cleanupRuntime, TEST_URL } from '../harness.js';
 
 const MODULE = 'wechat-notify';
 const APPID = 'wx0123456789abcdef';
@@ -55,7 +55,7 @@ function request(value, { agent, chunked = false, split = false, expectContinue 
         if (chunked) headers['Transfer-Encoding'] = 'chunked';
         else headers['Content-Length'] = Buffer.byteLength(value.body);
         if (expectContinue) headers.Expect = '100-continue';
-        const req = http.request({ host: '127.0.0.1', port: 8888, path: value.path, method: 'POST', agent, headers }, res => {
+        const req = http.request({ host: '127.0.0.1', port: TEST_PORT_NUM, path: value.path, method: 'POST', agent, headers }, res => {
             const chunks = [];
             res.on('data', data => chunks.push(data));
             res.on('end', () => resolveRequest({ status: res.statusCode, text: Buffer.concat(chunks).toString(), reused: req.reusedSocket }));
@@ -77,7 +77,7 @@ function request(value, { agent, chunked = false, split = false, expectContinue 
 
 describe('native WeChat message notifications', () => {
     beforeAll(async () => {
-        upstream = Bun.serve({ hostname: '127.0.0.1', port: 19006, async fetch(req) {
+        upstream = Bun.serve({ hostname: '127.0.0.1', port: fixturePort(19006), async fetch(req) {
             proxyCalls++;
             return Response.json({ body: await req.text(), length: req.headers.get('content-length'),
                 type: req.headers.get('content-type'), transfer: req.headers.get('transfer-encoding') });
@@ -208,7 +208,7 @@ describe('native WeChat message notifications', () => {
     });
 
     test('keeps request ownership balanced with synchronous echo content and reused sockets', async () => {
-        const socket = net.createConnection({ host: '127.0.0.1', port: 8888 });
+        const socket = net.createConnection({ host: '127.0.0.1', port: TEST_PORT_NUM });
         let incoming = '';
         let pending;
         socket.setTimeout(4000, () => socket.destroy(new Error('keepalive request timed out')));

@@ -1,30 +1,7 @@
-import { spawnSync } from "bun";
 /**
  * Mock Redis server using RESP (Redis Serialization Protocol)
  * Supports basic commands: PING, GET, SET, DEL, EXISTS, INCR, EXPIRE, TTL
  */
-
-
-function killStaleListeners(port) {
-  try {
-    const ss = spawnSync(["ss", "-ltnp", `sport = :${port}`], {
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    const raw = ss.stdout;
-    const text = raw == null
-      ? ""
-      : typeof raw === "string"
-        ? raw
-        : Buffer.from(raw).toString();
-    for (const match of text.matchAll(/pid=(\d+)/g)) {
-      const pid = Number(match[1]);
-      if (pid > 0 && pid !== process.pid) {
-        try { process.kill(pid, "SIGKILL"); } catch {}
-      }
-    }
-  } catch {}
-}
 
 export class RedisMock {
   constructor(port = 6379) {
@@ -36,7 +13,6 @@ export class RedisMock {
   }
 
   start() {
-    killStaleListeners(this.port);
     this.server = Bun.listen({
       hostname: "127.0.0.1",
       port: this.port,

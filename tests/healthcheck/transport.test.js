@@ -49,13 +49,13 @@ test("service probes drop and restore private CA trust across graceful reloads",
     await startProbe(dir, url, trust);
     const trusted = await until(x => x.probe_total_successes > 0);
 
-    writeProbeConfig(dir, url, "");
+    writeProbeConfig(dir, "");
     await reloadNginz();
     const rejected = await until(x => x.probe_total_failures > trusted.probe_total_failures);
     expect(rejected.probe_last_status).toBe(0);
     expect(rejected.probe_healthy).toBe(false);
 
-    writeProbeConfig(dir, url, trust);
+    writeProbeConfig(dir, trust);
     await reloadNginz();
     const restored = await until(x => x.probe_total_successes > rejected.probe_total_successes);
     expect(restored.probe_last_status).toBe(200);
@@ -78,7 +78,7 @@ test("a stalled DNS lookup or HTTP read leaves the only worker available and con
     async fetch() { hits++; await Bun.sleep(2500); return new Response("late"); } });
   try {
     for (const host of ["slow.invalid", "127.0.0.1"]) {
-      await startProbe(dir, `http://${host}:${server.port}/check`, `resolver 127.0.0.1:${dns.port} ipv6=off;`);
+      await startProbe(dir, `http://${host}:${server.port}/check`, "resolver 127.0.0.1:@DNS_PORT@ ipv6=off;", { DNS_PORT: dns.port });
       for (let i = 0; i < 120 && !(host === "slow.invalid" ? queries : hits); i++) await Bun.sleep(10);
       expect(host === "slow.invalid" ? queries : hits).toBeGreaterThan(0);
       const start = Date.now();
@@ -100,11 +100,11 @@ test("a stalled DNS lookup or HTTP read leaves the only worker available and con
   }
 }, 14000);
 
-async function startProbe(dir, url, settings) {
-  await startNginz(writeProbeConfig(dir, url, settings), "healthcheck");
+async function startProbe(dir, url, settings, variables = {}) {
+  await startNginz(writeProbeConfig(dir, settings), "healthcheck", { PROBE_URL: url, ...variables });
 }
 
-function writeProbeConfig(dir, url, settings) {
+function writeProbeConfig(dir, settings) {
   const file = join(dir, "nginx.conf");
   writeFileSync(file, `daemon off;
 worker_processes 1;
@@ -119,7 +119,7 @@ http {
     listen 8888;
     location /health {
       health_status;
-      health_probe ${url};
+      health_probe @PROBE_URL@;
       health_probe_interval 2s;
       health_probe_timeout 1000ms;
       health_probe_fails 1;

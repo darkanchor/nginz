@@ -42,7 +42,7 @@ http {
     location / {
       transform_response $.data.value;
       transform_response_max_size ${response.length};
-      proxy_pass http://127.0.0.1:${backend.port};
+      proxy_pass http://127.0.0.1:@BACKEND_PORT@;
     }
   }
 }`);
@@ -84,7 +84,7 @@ http {
     return { ticks: Number(stat[13]) + Number(stat[14]), peak: Number(status.match(/VmHWM:\s+(\d+)/)[1]) };
   }
   try {
-    const runtime = await startNginz(file, "graphql");
+    const runtime = await startNginz(file, "graphql", { BACKEND_PORT: backend.port });
     // The hard 100,000-field guard applies to every definition, even if
     // the selected operation is below the configured four-field limit.
     const over = query.replace("G16 on T { a }", "G16 on T { a b }");

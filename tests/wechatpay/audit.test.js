@@ -2,7 +2,7 @@ import { describe, test, expect, beforeAll, beforeEach, afterAll } from 'bun:tes
 import http from 'node:http';
 import net from 'node:net';
 import { readFileSync } from 'node:fs';
-import { startNginz, stopNginz, cleanupRuntime, createHTTPMock, TEST_URL } from '../harness.js';
+import { fixturePort, runtimeDir, TEST_PORT_NUM, startNginz, stopNginz, cleanupRuntime, createHTTPMock, TEST_URL } from '../harness.js';
 import { signedUpstreamResponse, verifyProxyAuthorization } from '../mocks/wechatpay.js';
 
 const privateKey = readFileSync('tests/wechatpay/fixtures/test_private.pem', 'utf8');
@@ -103,7 +103,7 @@ async function healthy() {
 
 function rawRequest(wire) {
     return new Promise((resolve, reject) => {
-        const socket = net.connect(8888, '127.0.0.1');
+        const socket = net.connect(TEST_PORT_NUM, '127.0.0.1');
         let response = '';
         socket.setTimeout(3000, () => socket.destroy(new Error('raw request timed out')));
         socket.on('connect', () => socket.write(wire));
@@ -124,7 +124,7 @@ function rawRequest(wire) {
 
 describe('WeChat API v3 request auditing (QuickJS)', () => {
     beforeAll(async () => {
-        mock = createHTTPMock(19001);
+        mock = createHTTPMock(fixturePort(19001));
         await startNginz('tests/wechatpay/nginx.conf', 'wechatpay');
     });
     beforeEach(() => mock.reset());
@@ -132,7 +132,7 @@ describe('WeChat API v3 request auditing (QuickJS)', () => {
         try {
             await stopNginz();
             mock?.stop();
-            const log = readFileSync('tests/wechatpay/runtime/logs/error.log', 'utf8');
+            const log = readFileSync(`${runtimeDir("wechatpay")}/logs/error.log`, 'utf8');
             const failures = log.split('\n').filter(line => /\[alert\]|\[crit\]|header already sent|pending events while closing request|exited on signal|panic:|js unhandled rejection/.test(line));
             expect(failures).toEqual([]);
         } finally {

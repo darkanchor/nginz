@@ -5,3 +5,5 @@ objs/
 Makefile
 perf/**/benchmark/output/
 perf/**/benchmark/runtime/
+tests/**/.nginz-*.conf
+tests/*/runtime-*/

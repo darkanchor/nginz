@@ -48,34 +48,55 @@ standard-library, and subrequest paths are covered by `tests/njs/`.
 Nginx development requires some system library dependencies, which shall be addressed first.
 A Dockerfile is provided as reference so that one can build their own dev image.
 
-### Container Tests
+### Integration test isolation
 
-Four modules rely on running containers for some of their integration tests. Tests
-use the current user's Docker access and fall back to `sudo -n docker` only when
-needed. Password prompts are never required. The nftset container retains its
-network capabilities so it can manage its isolated nftables ruleset.
+Bun assigns loopback ports to the test server and its mocks. The port numbers
+in checked-in nginx configurations identify fixtures. The harness writes a
+private copy next to the source configuration so relative imports still work.
+It stores logs and test data under `tests/<module>/runtime-*` and removes them
+during teardown. Set `KEEP_LOGS=1` to keep the files for debugging.
 
-**nftset** — Docker-isolated live nftables suite. Provisions temporary tables/sets inside a
-disposable container namespace so the host nftables ruleset is never touched.
+The harness stops only the server process group it starts. Tests that need
+a refused connection reserve a TCP port without listening. The pgrest timeout
+case accepts the connection locally and leaves startup unanswered.
 
-**acme** — Disposable Dockerized ACME services for the live single-domain HTTP-01 flow:
+### Container tests
 
-- `ghcr.io/letsencrypt/pebble:latest`
-- `ghcr.io/letsencrypt/pebble-challtestsrv:latest`
+The suites use local Docker access, with `sudo -n docker` as a fallback.
+Missing optional services or local fixture images produce visible skips.
+A failure after setup begins fails the test.
 
-**pgrest** — Requires a running PostgreSQL container named `pgrest-nginz-test`. The tests create
-and drop a dedicated database on each run, so no manual setup is needed beyond starting the container:
+**Redis** uses a fresh container on a Docker-assigned loopback port. The suite
+removes that container and its anonymous storage during teardown. Set
+`REDIS_TEST_IMAGE` to select a different local Redis image.
+
+**ACME** runs Pebble and its challenge service in a shared container network
+namespace on a local Docker bridge. HTTP-01 validation reaches the test server
+through an IPv4 bridge gateway on the host. Set `ACME_TEST_NETWORK` to select
+a local bridge other than the default `bridge`. Use `ACME_TEST_PEBBLE_IMAGE` and
+`ACME_TEST_CHALLENGE_IMAGE` to select local image versions or mirrors.
+
+To prepare the default Redis and ACME images, run
 
 ```bash
-docker run -d --name pgrest-nginz-test -p 5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18.1-trixie
+docker pull redis:8.6.2-trixie
+docker pull ghcr.io/letsencrypt/pebble:latest
+docker pull ghcr.io/letsencrypt/pebble-challtestsrv:latest
 ```
 
-**redis** — Requires a running Redis container named `redis-nginz-test`. Tests run against a
-real Redis instance, flushing all keys before each suite:
+**pgrest** discovers a disposable PostgreSQL fixture and creates its own
+databases and roles. See [pgrest prerequisites](tests/pgrest/README.md)
+for endpoint overrides and optional PostgREST coverage. For a local fixture,
+Docker can choose a free loopback port.
 
 ```bash
-docker run -d --name redis-nginz-test -p 6379:6379 redis:8.6.2-trixie
+docker run -d --name pgrest-nginz-test -p 127.0.0.1::5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18.1-trixie
 ```
+
+**nftset** builds a test image on first use, which requires network access
+for build dependencies. It selects Zig for the container architecture and
+runs with `NET_ADMIN` and `NET_RAW` inside an isolated network namespace.
+The host nftables rules remain unchanged.
 
 > [!NOTE]
 > The SSL zig bindings are generated with `OpenSSL 3`.

@@ -2,17 +2,23 @@ import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import { spawnSync } from "bun";
 import { createHash } from "node:crypto";
 import { join } from "path";
-import { mkdirSync, readFileSync, rmSync } from "fs";
+import { readFileSync } from "fs";
 import {
+  fixturePort,
   startNginz,
   stopNginz,
   cleanupRuntime,
+  runtimeDir,
   createHTTPMock,
   MOCK_PORTS,
   TEST_URL,
 } from "../harness.js";
 
 const MODULE = "upstream-balancer";
+const peer1 = `127.0.0.1:${MOCK_PORTS.HTTP_UPSTREAM_1}`;
+const peer2 = `127.0.0.1:${MOCK_PORTS.HTTP_UPSTREAM_2}`;
+const peer3 = `127.0.0.1:${fixturePort(19004)}`;
+
 function affinityHash(input) {
   return createHash("sha256").update(input).digest().readUInt32BE(0);
 }
@@ -57,11 +63,11 @@ describe("upstream-balancer", () => {
   let backend2;
 
   beforeAll(async () => {
-    // backend1 on 19002 — identifies itself so sticky tests can tell servers apart
+    // backend1 — identifies itself so sticky tests can tell servers apart
     backend1 = createHTTPMock(MOCK_PORTS.HTTP_UPSTREAM_1);
     backend1.setDefault({ status: 200, body: { server: "backend1" } });
 
-    // backend2 on 19003 — needed for /sticky determinism tests (two-server upstream)
+    // backend2 — needed for /sticky determinism tests (two-server upstream)
     backend2 = createHTTPMock(MOCK_PORTS.HTTP_UPSTREAM_2);
     backend2.setDefault({ status: 200, body: { server: "backend2" } });
 
@@ -239,12 +245,6 @@ describe("upstream-balancer config validation", () => {
       process.cwd(),
       `tests/${MODULE}/nginx-invalid.conf`
     );
-    const runtimeDir = join(
-      process.cwd(),
-      `tests/${MODULE}/runtime-invalid`
-    );
-    mkdirSync(join(runtimeDir, "logs"), { recursive: true });
-
     try {
       const result = spawnSync(
         [
@@ -253,7 +253,7 @@ describe("upstream-balancer config validation", () => {
           "-c",
           configPath,
           "-p",
-          runtimeDir,
+          runtimeDir(MODULE),
         ],
         { stdout: "pipe", stderr: "pipe" }
       );
@@ -262,7 +262,7 @@ describe("upstream-balancer config validation", () => {
       const stderr = result.stderr.toString();
       expect(stderr).toContain("test failed");
     } finally {
-      rmSync(runtimeDir, { recursive: true, force: true });
+      cleanupRuntime(MODULE);
     }
   });
 });
@@ -327,16 +327,40 @@ describe("upstream-balancer multi-worker consistency", () => {
   });
 });
 
+// Keep the selected peer busy until the second response arrives. Observing
+// the first request avoids depending on scheduler speed or a sleep interval.
+async function checkBusyPeer(primary, key, firstName, secondName) {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  primary.setDefault(async () => {
+    entered.resolve();
+    await release.promise;
+    return { status: 200, body: { server: firstName } };
+  });
+  const request = () => fetchClose(`${TEST_URL}/`, {
+    headers: { Cookie: `route=${key}` }, signal: AbortSignal.timeout(4000),
+  });
+  const first = request();
+  try {
+    await Promise.race([entered.promise, first.then(() => { throw Error("primary was bypassed"); })]);
+    const second = await request();
+    expect(second.status).toBe(200);
+    expect((await second.json()).server).toBe(secondName);
+  } finally {
+    release.resolve();
+  }
+  const result = await first;
+  expect(result.status).toBe(200);
+  expect((await result.json()).server).toBe(firstName);
+}
+
 describe("upstream-balancer round-robin state preservation", () => {
   let backend1;
   let backend2;
 
   beforeAll(async () => {
-    backend1 = createHTTPMock(19102);
-    backend1.setLatency(350);
-    backend1.setDefault({ status: 200, body: { server: "backend1" } });
-
-    backend2 = createHTTPMock(19103);
+    backend1 = createHTTPMock(fixturePort(19102));
+    backend2 = createHTTPMock(fixturePort(19103));
     backend2.setDefault({ status: 200, body: { server: "backend2" } });
 
     await startNginz(`tests/${MODULE}/nginx-runtime-semantics.conf`, MODULE);
@@ -352,26 +376,7 @@ describe("upstream-balancer round-robin state preservation", () => {
   test("sticky path still respects max_conns and falls through to another peer", async () => {
     const key = stickyKeyForPeer(0, 2, "max-conns");
 
-    const firstRequest = fetchClose(`${TEST_URL}/`, {
-      headers: { Cookie: `route=${key}` },
-    });
-
-    await Bun.sleep(75);
-
-    const secondStartedAt = Date.now();
-    const secondRes = await fetchClose(`${TEST_URL}/`, {
-      headers: { Cookie: `route=${key}` },
-    });
-    const secondElapsedMs = Date.now() - secondStartedAt;
-    const secondBody = await secondRes.json();
-
-    expect(secondRes.status).toBe(200);
-    expect(secondBody.server).toBe("backend2");
-    expect(secondElapsedMs).toBeLessThan(250);
-
-    const firstRes = await firstRequest;
-    expect(firstRes.status).toBe(200);
-    expect((await firstRes.json()).server).toBe("backend1");
+    await checkBusyPeer(backend1, key, "backend1", "backend2");
   });
 });
 
@@ -380,15 +385,8 @@ describe("upstream-balancer backup peer semantics", () => {
   let backend2;
 
   beforeAll(async () => {
-    backend1 = createHTTPMock(19112);
-    backend1.setDefault(async (req) => {
-      if ((req.headers.get("cookie") || "").includes("route=backup-contract")) {
-        await Bun.sleep(350);
-      }
-      return { status: 200, body: { server: "primary" } };
-    });
-
-    backend2 = createHTTPMock(19113);
+    backend1 = createHTTPMock(fixturePort(19112));
+    backend2 = createHTTPMock(fixturePort(19113));
     backend2.setDefault({ status: 200, body: { server: "backup" } });
 
     await startNginz(`tests/${MODULE}/nginx-backup.conf`, MODULE);
@@ -402,26 +400,7 @@ describe("upstream-balancer backup peer semantics", () => {
   });
 
   test("sticky maps only over primaries; fallback next may route to backup when primaries are unavailable", async () => {
-    const firstRequest = fetchClose(`${TEST_URL}/`, {
-      headers: { Cookie: "route=backup-contract" },
-    });
-
-    await Bun.sleep(75);
-
-    const secondStartedAt = Date.now();
-    const secondRes = await fetchClose(`${TEST_URL}/`, {
-      headers: { Cookie: "route=backup-contract" },
-    });
-    const secondElapsedMs = Date.now() - secondStartedAt;
-    const secondBody = await secondRes.json();
-
-    expect(secondRes.status).toBe(200);
-    expect(secondBody.server).toBe("backup");
-    expect(secondElapsedMs).toBeLessThan(250);
-
-    const firstRes = await firstRequest;
-    expect(firstRes.status).toBe(200);
-    expect((await firstRes.json()).server).toBe("primary");
+    await checkBusyPeer(backend1, "backup-contract", "primary", "backup");
   });
 });
 
@@ -430,7 +409,7 @@ describe("upstream-balancer retry and failure accounting", () => {
   let runtimeDir;
 
   beforeAll(async () => {
-    backend2 = createHTTPMock(19123);
+    backend2 = createHTTPMock(fixturePort(19123));
     backend2.setDefault({ status: 200, body: { server: "backend2" } });
 
     runtimeDir = await startNginz(`tests/${MODULE}/nginx-retry-failure.conf`, MODULE);
@@ -574,7 +553,7 @@ describe("upstream-balancer healthcheck integration", () => {
     res = await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ drain: "127.0.0.1:19003" }),
+      body: JSON.stringify({ drain: peer2 }),
     });
     expect(res.status).toBe(200);
 
@@ -590,7 +569,7 @@ describe("upstream-balancer healthcheck integration", () => {
     res = await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ undrain: "127.0.0.1:19003" }),
+      body: JSON.stringify({ undrain: peer2 }),
     });
     expect(res.status).toBe(200);
 
@@ -630,7 +609,7 @@ describe("upstream-balancer partial-mutation affinity regressions", () => {
     backend2 = createHTTPMock(MOCK_PORTS.HTTP_UPSTREAM_2);
     backend2.setDefault({ status: 200, body: { server: "backend2" } });
 
-    backend3 = createHTTPMock(19004);
+    backend3 = createHTTPMock(fixturePort(19004));
     backend3.setDefault({ status: 200, body: { server: "backend3" } });
 
     await startNginz(`tests/${MODULE}/nginx-dynamic-partial.conf`, MODULE);
@@ -650,8 +629,8 @@ describe("upstream-balancer partial-mutation affinity regressions", () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         peers: [
-          { address: "127.0.0.1:19002", weight: 1 },
-          { address: "127.0.0.1:19003", weight: 1 },
+          { address: peer1, weight: 1 },
+          { address: peer2, weight: 1 },
         ],
       }),
     });
@@ -667,7 +646,7 @@ describe("upstream-balancer partial-mutation affinity regressions", () => {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        add: [{ address: "127.0.0.1:19004", weight: 1 }],
+        add: [{ address: peer3, weight: 1 }],
       }),
     });
     expect(res.status).toBe(200);
@@ -692,26 +671,26 @@ describe("upstream-balancer partial-mutation affinity regressions", () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         peers: [
-          { address: "127.0.0.1:19002", weight: 1 },
-          { address: "127.0.0.1:19003", weight: 1 },
-          { address: "127.0.0.1:19004", weight: 1 },
+          { address: peer1, weight: 1 },
+          { address: peer2, weight: 1 },
+          { address: peer3, weight: 1 },
         ],
       }),
     });
     let res = await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ remove: ["127.0.0.1:19002"] }),
+      body: JSON.stringify({ remove: [peer1] }),
     });
     expect(res.status).toBe(200);
 
     res = await fetchClose(`${TEST_URL}/`, {
-      headers: { Cookie: "route=peer:127.0.0.1:19002" },
+      headers: { Cookie: `route=peer:${peer1}` },
     });
     expect(res.status).toBe(200);
     expect(["backend2", "backend3"]).toContain((await res.json()).server);
     expect(res.headers.get("set-cookie")).toContain("route=peer:");
-    expect(res.headers.get("set-cookie")).not.toContain("127.0.0.1:19002");
+    expect(res.headers.get("set-cookie")).not.toContain(peer1);
   });
 
   test("draining direct-peer cookies are treated as stale and rotated onto a non-draining peer", async () => {
@@ -720,24 +699,24 @@ describe("upstream-balancer partial-mutation affinity regressions", () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         peers: [
-          { address: "127.0.0.1:19002", weight: 1 },
-          { address: "127.0.0.1:19003", weight: 1 },
+          { address: peer1, weight: 1 },
+          { address: peer2, weight: 1 },
         ],
       }),
     });
     let res = await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ drain: "127.0.0.1:19002" }),
+      body: JSON.stringify({ drain: peer1 }),
     });
     expect(res.status).toBe(200);
 
     res = await fetchClose(`${TEST_URL}/`, {
-      headers: { Cookie: "route=peer:127.0.0.1:19002" },
+      headers: { Cookie: `route=peer:${peer1}` },
     });
     expect(res.status).toBe(200);
     expect((await res.json()).server).toBe("backend2");
-    expect(res.headers.get("set-cookie")).toContain("route=peer:127.0.0.1:19003");
+    expect(res.headers.get("set-cookie")).toContain(`route=peer:${peer2}`);
   });
 
   test("draining and undraining a hashed sticky target remaps and restores deterministic selection", async () => {
@@ -746,8 +725,8 @@ describe("upstream-balancer partial-mutation affinity regressions", () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         peers: [
-          { address: "127.0.0.1:19002", weight: 1 },
-          { address: "127.0.0.1:19003", weight: 1 },
+          { address: peer1, weight: 1 },
+          { address: peer2, weight: 1 },
         ],
       }),
     });
@@ -763,7 +742,7 @@ describe("upstream-balancer partial-mutation affinity regressions", () => {
     res = await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ drain: "127.0.0.1:19002" }),
+      body: JSON.stringify({ drain: peer1 }),
     });
     expect(res.status).toBe(200);
 
@@ -776,7 +755,7 @@ describe("upstream-balancer partial-mutation affinity regressions", () => {
     res = await fetchClose(`${TEST_URL}/dynamic-upstreams`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ undrain: "127.0.0.1:19002" }),
+      body: JSON.stringify({ undrain: peer1 }),
     });
     expect(res.status).toBe(200);
 

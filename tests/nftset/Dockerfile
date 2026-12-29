@@ -24,8 +24,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Official Zig 0.17.0 tarball — self-contained, pinned for reproducible container builds.
 ARG ZIG_VERSION=0.17.0
-ARG ZIG_ARCH=x86_64
-RUN curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz" \
+# Select the toolchain for the container architecture, including cross-builds.
+RUN case "$(dpkg --print-architecture)" in \
+        amd64) ZIG_ARCH=x86_64 ;; \
+        arm64) ZIG_ARCH=aarch64 ;; \
+        armhf) ZIG_ARCH=arm ;; \
+        i386) ZIG_ARCH=x86 ;; \
+        ppc64el) ZIG_ARCH=powerpc64le ;; \
+        riscv64|s390x) ZIG_ARCH="$(dpkg --print-architecture)" ;; \
+        *) echo "Unsupported Zig architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac && curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz" \
     | tar -xJ -C /opt \
     && mv "/opt/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}" /opt/zig \
     && ln -sf /opt/zig/zig /usr/local/bin/zig \

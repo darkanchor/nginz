@@ -72,7 +72,7 @@ describe.skipIf(Boolean(fixture.skip))("pgrest SQL construction with real Postgr
       jwt_require_claim sub eq fixture; jwt_require_claim role eq ${USER}; jwt_require_claim appid eq fixture-client;
       jwt_require_claim app eq ${RUN}; jwt_require_claim oid !eq ""; jwt_require_claim exp gt 0;
       jwt_validate_exp on; jwt_validate_sig on;`;
-    const pg = `pgrest_pass "host=${fixture.host} port=${fixture.port} dbname=${RUN} user=${AUTH} password=${PASSWORD} connect_timeout=3";
+    const pg = `pgrest_pass "host=${fixture.host} port=@PGPORT@ dbname=${RUN} user=${AUTH} password=${PASSWORD} connect_timeout=3";
       pgrest_schemas audit; pgrest_pool_size 2; pgrest_json_scalar on; pgrest_jwt_secret "${SECRET}"; pgrest_anon_role ${ANON};`;
     const path = join(directory, "nginx.conf");
     writeFileSync(path, `daemon off; error_log logs/error.log debug; pid logs/nginx.pid;
@@ -84,7 +84,7 @@ describe.skipIf(Boolean(fixture.skip))("pgrest SQL construction with real Postgr
           location /rpc/ { ${jwt} ${pg} } location /api/ { ${jwt} ${pg} }
           location / { return 404; }
         } }`, { mode: 0o600 });
-    await startNginz(path, MODULE);
+    await startNginz(path, MODULE, { PGPORT: fixture.port });
   }, 30000);
 
   afterAll(async () => {

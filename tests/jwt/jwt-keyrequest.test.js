@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
-import { startNginz, stopNginz, cleanupRuntime, TEST_URL } from "../harness.js";
+import { fixturePort, startNginz, stopNginz, cleanupRuntime, TEST_URL } from "../harness.js";
 import { createHmac } from "crypto";
 import { writeFileSync, unlinkSync } from "fs";
 
@@ -55,7 +55,7 @@ describe("JWT — Key Request (Subrequest)", () => {
   let gate;
   beforeAll(async () => {
     compressedServer = Bun.serve({
-      port: 19005,
+      port: fixturePort(19005),
       async fetch(req) {
         const url = new URL(req.url);
         if (url.pathname === "/rotate") {

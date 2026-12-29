@@ -2,6 +2,8 @@ import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import { existsSync, mkdirSync, rmSync, readFileSync, realpathSync } from "fs";
 import { join } from "path";
 import {
+  fixturePort,
+  runtimeDir,
   startNginz,
   reloadNginz,
   stopNginz,
@@ -13,7 +15,7 @@ import {
 } from "../harness.js";
 
 const MODULE = "acme";
-const TEST_URL_8890 = "http://127.0.0.1:8890";
+const TEST_URL_8890 = `http://127.0.0.1:${fixturePort(8890)}`;
 const ACME_MOCK_URL = `http://127.0.0.1:${MOCK_PORTS.ACME}`;
 
 let acmeMock;
@@ -25,7 +27,7 @@ async function restartAcmeEnvironment() {
     acmeMock = null;
   }
 
-  const acmeStoragePath = `tests/${MODULE}/runtime/acme`;
+  const acmeStoragePath = `${runtimeDir(MODULE)}/acme`;
   if (existsSync(acmeStoragePath)) {
     rmSync(acmeStoragePath, { recursive: true });
   }
@@ -97,13 +99,12 @@ function fetchClose(url, init = {}) {
 describe("acme module", () => {
   beforeAll(async () => {
     // Ensure clean state
-    const acmeStoragePath = `tests/${MODULE}/runtime/acme`;
+    const acmeStoragePath = `${runtimeDir(MODULE)}/acme`;
     if (existsSync(acmeStoragePath)) {
       rmSync(acmeStoragePath, { recursive: true });
     }
     mkdirSync(acmeStoragePath, { recursive: true });
 
-    // Unit mock binds :14001 (MOCK_PORTS.ACME), separate from live Pebble :14000.
     await prepareMockPorts(MOCK_PORTS.ACME);
     acmeMock = createACMEMock(MOCK_PORTS.ACME);
 
@@ -431,7 +432,7 @@ describe("acme module", () => {
       await triggerAcmeFlow();
 
       const errorLog = readFileSync(
-        join(process.cwd(), "tests", MODULE, "runtime", "logs", "error.log"),
+        join(runtimeDir(MODULE), "logs", "error.log"),
         "utf8"
       );
       expect(errorLog).not.toContain("header already sent");
@@ -441,7 +442,7 @@ describe("acme module", () => {
   describe("Storage", () => {
     test("storage base directory can be created", () => {
       // Create the storage directory if it doesn't exist
-      const storagePath = `tests/${MODULE}/runtime/acme`;
+      const storagePath = `${runtimeDir(MODULE)}/acme`;
       if (!existsSync(storagePath)) {
         mkdirSync(storagePath, { recursive: true });
       }
@@ -449,7 +450,7 @@ describe("acme module", () => {
     });
 
     test("account key is stored after trigger initialization", () => {
-      const accountKeyPath = `tests/${MODULE}/runtime/acme/account.key`;
+      const accountKeyPath = `${runtimeDir(MODULE)}/acme/account.key`;
       expect(existsSync(accountKeyPath)).toBe(true);
 
       const key = readFileSync(accountKeyPath, "utf8");
@@ -459,8 +460,8 @@ describe("acme module", () => {
     test("certificate is stored after successful issuance with shared ACME progress", async () => {
       await restartAcmeEnvironment();
 
-      const certPath = `tests/${MODULE}/runtime/acme/certs/test.example.com/fullchain.pem`;
-      const keyPath = `tests/${MODULE}/runtime/acme/certs/test.example.com/privkey.pem`;
+      const certPath = `${runtimeDir(MODULE)}/acme/certs/test.example.com/fullchain.pem`;
+      const keyPath = `${runtimeDir(MODULE)}/acme/certs/test.example.com/privkey.pem`;
 
       if (existsSync(certPath)) {
         rmSync(certPath);
@@ -542,8 +543,8 @@ describe("acme module", () => {
 
   test("simultaneous domains keep one account key and disabled renewal cannot reset a session", async () => {
     await restartAcmeEnvironment();
-    const file = "tests/acme/runtime/acme/account.key";
-    const second = "http://127.0.0.1:8889";
+    const file = `${runtimeDir(MODULE)}/acme/account.key`;
+    const second = `http://127.0.0.1:${fixturePort(8889)}`;
     const initialized = await Promise.all([TEST_URL, second].map(async url => {
       expect((await triggerAcmeFlow(url)).status).toBe("initialized");
       return readFileSync(file, "utf8");
@@ -579,7 +580,7 @@ describe("acme module", () => {
         },
       }), { headers });
     };
-    for (const base of [TEST_URL, "http://127.0.0.1:8889"]) {
+    for (const base of [TEST_URL, `http://127.0.0.1:${fixturePort(8889)}`]) {
       await triggerAcmeFlow(base);
       const start = Date.now();
       expect((await triggerAcmeFlow(base)).status).toBe("started");
@@ -633,7 +634,7 @@ describe("acme module", () => {
     const pending = fetchClose(TEST_URL + "/.well-known/acme-trigger", { method: "POST" }).catch(() => null);
     try {
       await hit.promise;
-      const master = Number(readFileSync("tests/acme/runtime/logs/nginx.pid", "utf8"));
+      const master = Number(readFileSync(`${runtimeDir(MODULE)}/logs/nginx.pid`, "utf8"));
       const bin = realpathSync("./zig-out/bin/nginz");
       expect(realpathSync(`/proc/${master}/exe`)).toBe(bin);
       const workers = readFileSync(`/proc/${master}/task/${master}/children`, "utf8").trim().split(/\s+/).map(Number);

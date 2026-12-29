@@ -2,8 +2,6 @@ import qs from 'querystring';
 import fs from 'fs';
 import xml from 'xml';
 
-const TMP = '/tmp/nginz-njs-stdlib-test.txt';
-
 // querystring
 function qs_stringify(r) {
     r.return(200, qs.stringify(JSON.parse(r.requestText)));
@@ -22,25 +20,25 @@ function qs_roundtrip(r) {
 
 // fs
 function fs_write(r) {
-    fs.writeFileSync(TMP, r.requestText);
+    fs.writeFileSync(r.variables.stdlib_file, r.requestText);
     r.return(200, 'ok');
 }
 
 function fs_read(r) {
     try {
-        r.return(200, fs.readFileSync(TMP, 'utf8'));
+        r.return(200, fs.readFileSync(r.variables.stdlib_file, 'utf8'));
     } catch (e) {
         r.return(404, 'not found');
     }
 }
 
 function fs_append(r) {
-    fs.appendFileSync(TMP, r.requestText);
+    fs.appendFileSync(r.variables.stdlib_file, r.requestText);
     r.return(200, 'ok');
 }
 
 function fs_unlink(r) {
-    try { fs.unlinkSync(TMP); } catch (e) {}
+    try { fs.unlinkSync(r.variables.stdlib_file); } catch (e) {}
     r.return(200, 'ok');
 }
 

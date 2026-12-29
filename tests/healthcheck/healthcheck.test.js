@@ -703,7 +703,7 @@ describe("healthcheck module", () => {
       );
 
       expect(body.peers[0].upstream).toBe("backend");
-      expect(body.peers[0].peer).toBe("127.0.0.1:19002");
+      expect(body.peers[0].peer).toBe(`127.0.0.1:${MOCK_PORTS.HTTP_UPSTREAM_1}`);
       expect(body.peers[0].probe_healthy).toBe(true);
       expect(upstream.getRequestsFor("/peer-probe", "GET").length).toBeGreaterThan(0);
     });
@@ -716,7 +716,7 @@ describe("healthcheck module", () => {
 
       const text = await res.text();
       expect(text).toContain("nginz_health_peer_probe_healthy");
-      expect(text).toContain("peer=\"127.0.0.1:19002\"");
+      expect(text).toContain(`peer="127.0.0.1:${MOCK_PORTS.HTTP_UPSTREAM_1}"`);
     });
   });
 

@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
-import { startNginz, reloadNginz, stopNginz, cleanupRuntime, TEST_URL } from "../harness.js";
+import { runtimeDir, startNginz, reloadNginz, stopNginz, cleanupRuntime, TEST_URL } from "../harness.js";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -41,7 +41,7 @@ const RULE_FIXTURES = {
   WAF_BODY_RULES_FILE: "body.rules",
   WAF_RESPONSE_RULES_FILE: "response.rules",
 };
-const ERROR_LOG = `${process.cwd()}/tests/${MODULE}/runtime/logs/error.log`;
+const errorLogPath = () => `${runtimeDir(MODULE)}/logs/error.log`;
 let generatedConfigPath = "";
 let stagedFixturesDir = "";
 let stagedRulePaths;
@@ -80,11 +80,11 @@ function stageWafFixtures() {
 
 async function waitForLogContains(needle, attempts = 10) {
   for (let i = 0; i < attempts; i++) {
-    const text = await Bun.file(ERROR_LOG).text().catch(() => "");
+    const text = await Bun.file(errorLogPath()).text().catch(() => "");
     if (text.includes(needle)) return text;
     await Bun.sleep(50);
   }
-  return Bun.file(ERROR_LOG).text().catch(() => "");
+  return Bun.file(errorLogPath()).text().catch(() => "");
 }
 
 async function fetchNoKeepAlive(url, init = {}) {
@@ -755,7 +755,7 @@ describe("waf module", () => {
     });
 
     test("nolog suppresses detect-mode match logging", async () => {
-      const before = await Bun.file(ERROR_LOG).text().catch(() => "");
+      const before = await Bun.file(errorLogPath()).text().catch(() => "");
       const beforeCount = (before.match(/nolog-path-hidden/g) ?? []).length;
 
       const res = await fetchNoKeepAlive(`${TEST_URL}/rules-nolog/nolog-path`);
@@ -764,7 +764,7 @@ describe("waf module", () => {
       expect(body).toContain("rules nolog response");
 
       await Bun.sleep(100);
-      const after = await Bun.file(ERROR_LOG).text().catch(() => "");
+      const after = await Bun.file(errorLogPath()).text().catch(() => "");
       const afterCount = (after.match(/nolog-path-hidden/g) ?? []).length;
       expect(afterCount).toBe(beforeCount);
     });

@@ -2,6 +2,8 @@ import { createPostgresMock, dataSql } from './mock.js';
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
+  fixturePort,
+  runtimeDir,
   startNginz,
   reloadNginz,
   stopNginz,
@@ -30,7 +32,7 @@ describe("pgrest module", () => {
   beforeAll(async () => {
     // Start PostgreSQL mock server
     pgMock = createPostgresMock(MOCK_PORTS.POSTGRES);
-    resetPgMock = createPostgresMock(15434);
+    resetPgMock = createPostgresMock(fixturePort(15434));
     resetPgMock.setQueryHandler(/^SELECT \* FROM users$/, () => ({
       columns: ["id", "name"],
       rows: [["99", "Secondary Backend"]],
@@ -618,7 +620,7 @@ describe("pgrest module", () => {
         expect(reply.body[0].name).toBe("John Doe");
       }
     }
-    const logs = readFileSync("tests/pgrest/runtime/logs/error.log", "utf8");
+    const logs = readFileSync(`${runtimeDir(MODULE)}/logs/error.log`, "utf8");
     expect(logs).not.toMatch(/exited on signal|signal 11|segmentation fault/i);
   });
 
@@ -2507,7 +2509,7 @@ describe("pgrest module", () => {
       // exit. Otherwise nginx reports "open socket ... left in connection" on
       // every graceful reload. Routine pool traces are debug-only as well.
       await Bun.sleep(500);
-      const errorLog = await Bun.file(`tests/${MODULE}/runtime/logs/error.log`).text();
+      const errorLog = await Bun.file(`${runtimeDir(MODULE)}/logs/error.log`).text();
       expect(errorLog).not.toContain("open socket");
       expect(errorLog).not.toMatch(/\[warn\].*pgrest-(trace|watch)/);
     });

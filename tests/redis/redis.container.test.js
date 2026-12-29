@@ -1,68 +1,31 @@
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
-import { dockerCommand } from "../docker.js";
+import { docker, localImages, publishedPort } from "../docker.js";
 import { startNginz, stopNginz, cleanupRuntime, TEST_URL } from "../harness.js";
 
 const MODULE = "redis";
-const REDIS_CONTAINER = "redis-nginz-test";
+const images = localImages("redis", process.env.REDIS_TEST_IMAGE || "redis:8.6.2-trixie");
+let container;
 
-// ---------------------------------------------------------------------------
-// Shell helpers
-// ---------------------------------------------------------------------------
-
-function runResult(command) {
-  const result = Bun.spawnSync(command, {
-    stdout: "pipe",
-    stderr: "pipe",
-    cwd: process.cwd(),
-    env: process.env,
-  });
-  return {
-    exitCode: result.exitCode,
-    stdout: result.stdout ? Buffer.from(result.stdout).toString() : "",
-    stderr: result.stderr ? Buffer.from(result.stderr).toString() : "",
-  };
-}
-
-function run(command) {
-  const result = runResult(command);
-  if (result.exitCode !== 0) {
-    throw new Error(`Command failed: ${command.join(" ")}\n${result.stdout}${result.stderr}`.trim());
-  }
-  return result;
-}
-
-function ensureContainerRunning(name) {
-  const result = runResult([...dockerCommand(), "inspect", "--format", "{{.State.Running}}", name]);
-  if (result.exitCode !== 0 || !result.stdout.trim().includes("true")) {
-    throw new Error(`Container ${name} is not running. Start it before running container tests.`);
-  }
-}
-
-function ensureHostPortOpen(host, port) {
-  const result = runResult(["nc", "-z", host, String(port)]);
-  if (result.exitCode !== 0) {
-    throw new Error(`Port ${port} on ${host} is not reachable. Ensure the Redis container exposes host port ${port} (e.g., -p ${port}:${port}).`);
-  }
-}
-
-// Run redis-cli inside the container
 function redisCli(...args) {
-  const result = Bun.spawnSync(
-    [...dockerCommand(), "exec", "-i", REDIS_CONTAINER, "redis-cli", ...args],
-    { stdout: "pipe", stderr: "pipe" }
-  );
-  const stdout = result.stdout ? Buffer.from(result.stdout).toString().trim() : "";
-  const stderr = result.stderr ? Buffer.from(result.stderr).toString().trim() : "";
-  if (result.exitCode !== 0) {
-    throw new Error(`redis-cli failed: ${args.join(" ")}\n${stdout}${stderr}`);
-  }
-  return stdout;
+  return docker("exec", container, "redis-cli", "--raw", ...args);
 }
 
-// ---------------------------------------------------------------------------
-// Suite
-// ---------------------------------------------------------------------------
-
+async function waitForRedis(port) {
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    try {
+      // Probe the exact endpoint nginz will use, including Docker forwarding.
+      const socket = await Bun.connect({
+        hostname: "127.0.0.1", port,
+        socket: { data() {}, error() {} },
+      });
+      socket.end();
+      if (redisCli("PING") === "PONG") return;
+    } catch {}
+    await Bun.sleep(100);
+  }
+  throw new Error(`Redis did not become ready: ${docker("logs", container)}`);
+}
 
 // Always close the connection: nginx closes after some non-2xx module responses
 // and Bun's keep-alive pool can race the FIN into the next test's fetch.
@@ -71,13 +34,17 @@ function fetchClose(url, init = {}) {
   return fetch(url, { ...init, headers });
 }
 
-describe("redis module - real Redis integration", () => {
+describe.skipIf(!images)("redis module - real Redis integration", () => {
   beforeAll(async () => {
-    ensureContainerRunning(REDIS_CONTAINER);
-    ensureHostPortOpen("127.0.0.1", 6379);
+    // Use a fresh server and anonymous storage. Never touch a pre-existing Redis.
+    container = docker("create", "--pull=never", "-p", "127.0.0.1::6379", images[0]);
+    docker("start", container);
+    const port = publishedPort(container, "6379/tcp");
+    await waitForRedis(port);
 
-    // Flush all keys to start clean
-    redisCli("FLUSHALL");
+    // Verify the published endpoint against a value only this container has.
+    const probe = crypto.randomUUID();
+    redisCli("SET", "get/fixture", probe);
 
     // Pre-populate test data
     redisCli("SET", "test-key", "test-value");
@@ -85,12 +52,17 @@ describe("redis module - real Redis integration", () => {
     redisCli("SET", "get/counter", "42");
     redisCli("SET", "get/json-data", '{"name":"test","count":123}');
 
-    await startNginz(`tests/${MODULE}/nginx.container.conf`, MODULE);
+    await startNginz(`tests/${MODULE}/nginx.container.conf`, MODULE, { REDIS_PORT: port });
+    const response = await fetchClose(`${TEST_URL}/get/fixture`);
+    expect((await response.json()).value).toBe(probe);
   }, 30000);
 
   afterAll(async () => {
-    await stopNginz();
-    cleanupRuntime(MODULE);
+    try { await stopNginz(); }
+    finally {
+      cleanupRuntime(MODULE);
+      if (container) docker("rm", "-fv", container);
+    }
   }, 30000);
 
   // =========================================================================

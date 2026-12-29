@@ -1,31 +1,100 @@
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
-import { dockerCommand } from "../docker.js";
-import { existsSync, readFileSync, unlinkSync } from "fs";
+import { docker, localImages, publishedPort } from "../docker.js";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
+import { isIPv4 } from "node:net";
 import {
   startNginz,
   stopNginz,
   cleanupRuntime as cleanupHarnessRuntime,
-  ensurePortFree,
-  stopAcmeDockerContainers,
+  runtimeDir,
   TEST_URL,
 } from "../harness.js";
 
 const MODULE = "acme";
 const DOMAIN = "live-acme.test";
-const PEBBLE_IMAGE = "ghcr.io/letsencrypt/pebble:latest";
-const CHALLTESTSRV_IMAGE = "ghcr.io/letsencrypt/pebble-challtestsrv:latest";
-// Stable names so a crashed prior run can be force-removed before rebinding
-// host-network ports (timestamped names left orphans holding :14000 forever).
-const PEBBLE_CONTAINER = "nginz-acme-pebble";
-const CHALLTESTSRV_CONTAINER = "nginz-acme-challtestsrv";
-const PEBBLE_CONFIG_HOST = join(process.cwd(), "tests", MODULE, "pebble-config.json");
-const PEBBLE_CONFIG = "/test/pebble-config.json";
-const PEBBLE_CA_HOST = join(process.cwd(), "tests", MODULE, "pebble.minica.pem");
-const STORAGE_DIR = join(process.cwd(), "tests", MODULE, "runtime", "acme");
-const ERROR_LOG = join(process.cwd(), "tests", MODULE, "runtime", "logs", "error.log");
-// Pebble ACME :14000, management :15000, challtestsrv DNS :8053
-const PEBBLE_PORTS = [14000, 15000, 8053];
+const images = localImages("acme",
+  process.env.ACME_TEST_PEBBLE_IMAGE || "ghcr.io/letsencrypt/pebble:latest",
+  process.env.ACME_TEST_CHALLENGE_IMAGE || "ghcr.io/letsencrypt/pebble-challtestsrv:latest",
+);
+const network = process.env.ACME_TEST_NETWORK || "bridge";
+function challengeEndpoint() {
+  if (!images) return;
+  const info = JSON.parse(docker("network", "inspect", network))[0];
+  if (info.Driver === "bridge") {
+    // A bridge with no running containers can be DOWN and absent from
+    // networkInterfaces() even though its gateway is already bindable.
+    for (const { Gateway: host } of info.IPAM.Config || []) {
+      if (!isIPv4(host)) continue;
+      try {
+        const probe = Bun.listen({ hostname: host, port: 0, socket: { data() {} } });
+        const port = probe.port;
+        probe.stop(true);
+        return { host, port };
+      } catch (error) {
+        if (error.code !== "EADDRNOTAVAIL") throw error;
+      }
+    }
+  }
+  console.warn(`[acme] skipped: ${network} needs an IPv4 bridge gateway on the test host for HTTP-01`);
+}
+const endpoint = challengeEndpoint();
+let pebble, challenge, storageDir, errorLogPath, variables;
+
+async function waitForService(url, options = {}) {
+  const deadline = Date.now() + 15000;
+  let last;
+  do {
+    try {
+      const res = await fetch(url, {
+        ...options, signal: AbortSignal.timeout(1000), headers: { Connection: "close" },
+      });
+      const body = await res.text();
+      if (!res.ok) throw new Error(`${url} returned ${res.status}: ${body}`);
+      return body;
+    } catch (error) { last = error; }
+    await Bun.sleep(100);
+  } while (Date.now() < deadline);
+  throw last;
+}
+
+async function startServices() {
+  const dir = runtimeDir(MODULE);
+  storageDir = join(dir, "acme");
+  errorLogPath = join(dir, "logs", "error.log");
+  // DNS and Pebble share one private network namespace. Only Docker's
+  // dynamically published loopback endpoints are visible to the test client.
+  challenge = docker("create", "--pull=never", "--network", network,
+    "-p", "127.0.0.1::8053/udp", "-p", "127.0.0.1::8055", "-p", "127.0.0.1::14000",
+    images[1], "-defaultIPv6", "", "-defaultIPv4", "127.0.0.1");
+  docker("start", challenge);
+  const management = publishedPort(challenge, "8055/tcp");
+  variables = {
+    DNS_PORT: publishedPort(challenge, "8053/udp"),
+    PEBBLE_PORT: publishedPort(challenge, "14000/tcp"),
+    CHALLENGE_ADDRESS: `${endpoint.host}:${endpoint.port}`,
+  };
+  // Inside the container only the challenge domain should resolve back to
+  // the host. nginx resolves Pebble's certificate name to loopback.
+  await waitForService(`http://127.0.0.1:${management}/add-a`, {
+    method: "POST", body: JSON.stringify({ host: DOMAIN + ".", addresses: [endpoint.host] }),
+  });
+  const config = JSON.parse(readFileSync(join(import.meta.dir, "pebble-config.json"), "utf8"));
+  config.pebble.httpPort = endpoint.port;
+  const file = join(dir, "pebble-config.json");
+  writeFileSync(file, JSON.stringify(config));
+  pebble = docker("create", "--pull=never", "--network", `container:${challenge}`,
+    "-e", "PEBBLE_VA_NOSLEEP=1", "-e", "PEBBLE_VA_ALWAYS_VALID=0",
+    "-e", "PEBBLE_WFE_NONCEREJECT=0", images[0],
+    "-config", "/test/pebble-config.json", "-dnsserver", "127.0.0.1:8053");
+  docker("cp", file, `${pebble}:/test/pebble-config.json`);
+  docker("cp", `${pebble}:/test/certs/pebble.minica.pem`, join(dir, "pebble.minica.pem"));
+  docker("start", pebble);
+  // This readiness check precedes the actual nginx certificate tests below.
+  const directory = await waitForService(`https://127.0.0.1:${variables.PEBBLE_PORT}/dir`,
+    { tls: { rejectUnauthorized: false } });
+  expect(JSON.parse(directory).newOrder).toBeDefined();
+}
 
 function runResult(command, options = {}) {
   const result = Bun.spawnSync(command, {
@@ -42,151 +111,6 @@ function runResult(command, options = {}) {
   };
 }
 
-function run(command, options = {}) {
-  const result = runResult(command, options);
-
-  if (result.exitCode !== 0) {
-    throw new Error(`${command.join(" ")} failed\n${result.stdout}${result.stderr}`.trim());
-  }
-
-  return result;
-}
-
-function docker(...args) {
-  return run([...dockerCommand(), ...args]);
-}
-
-function ensureDockerAvailable() {
-  const result = runResult([...dockerCommand(), "info"]);
-  if (result.exitCode !== 0) {
-    throw new Error(`Docker is required for ACME live tests but is not available.\n${result.stdout}${result.stderr}`.trim());
-  }
-}
-
-function ensureDockerImageAvailable(image) {
-  const result = runResult([...dockerCommand(), "image", "inspect", image]);
-  if (result.exitCode !== 0) {
-    throw new Error(
-      `Required Docker image is not available locally: ${image}\nPull it first, then rerun the test.\n${result.stdout}${result.stderr}`.trim()
-    );
-  }
-}
-
-function containerDiagnostics(name) {
-  const inspect = runResult([
-    ...dockerCommand(),
-    "inspect",
-    "--format",
-    "Running={{.State.Running}} Status={{.State.Status}} ExitCode={{.State.ExitCode}} Error={{.State.Error}}",
-    name,
-  ]);
-  const logs = runResult([...dockerCommand(), "logs", "--tail", "80", name]);
-  return [
-    `inspect: ${inspect.stdout}${inspect.stderr}`.trim(),
-    `logs:\n${logs.stdout}${logs.stderr}`.trim(),
-  ].join("\n");
-}
-
-function assertContainerRunning(name) {
-  const result = runResult([...dockerCommand(), "inspect", "--format", "{{.State.Running}}", name]);
-  if (result.exitCode !== 0) {
-    throw new Error(`Container ${name} is not inspectable.\n${result.stdout}${result.stderr}`.trim());
-  }
-  if (!result.stdout.trim().includes("true")) {
-    throw new Error(`Container ${name} exited before becoming ready.\n${containerDiagnostics(name)}`);
-  }
-}
-
-// Remove known + legacy timestamped nginz-acme-* containers so host ports
-// can be rebound. No --rm on run: crashed containers stay inspectable.
-function stopAllAcmeContainers() {
-  for (const name of [PEBBLE_CONTAINER, CHALLTESTSRV_CONTAINER]) {
-    runResult([...dockerCommand(), "rm", "-f", name]);
-  }
-  // Shared helper removes legacy timestamped containers too.
-  stopAcmeDockerContainers();
-}
-
-async function freePebblePorts() {
-  stopAllAcmeContainers();
-  for (const port of PEBBLE_PORTS) {
-    // ensurePortFree bind-probes; also re-drops nginz-acme containers for
-    // :14000/:15000/:8053 because unprivileged ss hides root docker pids.
-    await ensurePortFree(port, 15000);
-  }
-}
-
-function startChalltestsrv() {
-  docker(
-    "run",
-    "--pull=never",
-    "-d",
-    "--name",
-    CHALLTESTSRV_CONTAINER,
-    "--network",
-    "host",
-    CHALLTESTSRV_IMAGE,
-    "-defaultIPv6",
-    "",
-    "-defaultIPv4",
-    "127.0.0.1"
-  );
-  assertContainerRunning(CHALLTESTSRV_CONTAINER);
-}
-
-function startPebble() {
-  docker(
-    "run",
-    "--pull=never",
-    "-d",
-    "--name",
-    PEBBLE_CONTAINER,
-    "--network",
-    "host",
-    "-v",
-    `${PEBBLE_CONFIG_HOST}:${PEBBLE_CONFIG}:ro`,
-    "-e",
-    "PEBBLE_VA_NOSLEEP=1",
-    "-e",
-    "PEBBLE_VA_ALWAYS_VALID=0",
-    "-e",
-    "PEBBLE_WFE_NONCEREJECT=0",
-    PEBBLE_IMAGE,
-    "-config",
-    PEBBLE_CONFIG,
-    "-dnsserver",
-    "127.0.0.1:8053"
-  );
-  // Brief grace: bind failures exit almost immediately; healthy start stays up.
-  const deadline = Date.now() + 2000;
-  while (Date.now() < deadline) {
-    const running = runResult([
-      ...dockerCommand(),
-      "inspect",
-      "--format",
-      "{{.State.Running}}",
-      PEBBLE_CONTAINER,
-    ]);
-    if (running.exitCode === 0 && running.stdout.trim().includes("true")) {
-      break;
-    }
-    if (running.exitCode === 0 && running.stdout.trim().includes("false")) {
-      throw new Error(`Pebble container exited on start.\n${containerDiagnostics(PEBBLE_CONTAINER)}`);
-    }
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-  }
-  assertContainerRunning(PEBBLE_CONTAINER);
-  docker("cp", `${PEBBLE_CONTAINER}:/test/certs/pebble.minica.pem`, PEBBLE_CA_HOST);
-}
-
-function stopContainer(name) {
-  try {
-    runResult([...dockerCommand(), "rm", "-f", name]);
-  } catch {
-    // best-effort
-  }
-}
-
 function triggerAcmeFlow(renew = false) {
   return fetchClose(`${TEST_URL}/.well-known/acme-trigger${renew ? "?renew=1" : ""}`, {
     method: renew ? "POST" : "GET",
@@ -196,7 +120,7 @@ function triggerAcmeFlow(renew = false) {
     try {
       return JSON.parse(body);
     } catch {
-      const nginxLog = existsSync(ERROR_LOG) ? readFileSync(ERROR_LOG, "utf8") : "<error log unavailable>";
+      const nginxLog = existsSync(errorLogPath) ? readFileSync(errorLogPath, "utf8") : "<error log unavailable>";
       throw new Error(`Failed to parse ACME trigger response as JSON. Status=${res.status}. Raw response:\n${body}\nnginx error log:\n${nginxLog}`);
     }
   });
@@ -220,42 +144,10 @@ async function waitForRunnerReady(timeout = 10000) {
   throw new Error("Timeout waiting for containerized ACME runner");
 }
 
-async function waitForPebbleReady(timeout = 15000) {
-  const start = Date.now();
-  let lastCurl = "";
-  while (Date.now() - start < timeout) {
-    const running = runResult([
-      ...dockerCommand(),
-      "inspect",
-      "--format",
-      "{{.State.Running}}",
-      PEBBLE_CONTAINER,
-    ]);
-    if (running.exitCode !== 0 || !running.stdout.trim().includes("true")) {
-      throw new Error(
-        `Pebble container exited while waiting for readiness.\n${containerDiagnostics(PEBBLE_CONTAINER)}`,
-      );
-    }
-    try {
-      const res = run(["curl", "-sk", "https://127.0.0.1:14000/dir"]);
-      if (res.stdout.includes('"newOrder"')) {
-        return;
-      }
-      lastCurl = res.stdout.slice(0, 200);
-    } catch (error) {
-      lastCurl = String(error?.message || error);
-    }
-    await Bun.sleep(100);
-  }
-  throw new Error(
-    `Timeout waiting for Pebble directory endpoint.\nlast=${lastCurl}\n${containerDiagnostics(PEBBLE_CONTAINER)}`,
-  );
-}
-
 async function triggerUntilIssued({ maxSteps = 48, stepDelayMs = 100 } = {}) {
-  const accountKeyPath = join(STORAGE_DIR, "account.key");
-  const certPath = join(STORAGE_DIR, "certs", DOMAIN, "fullchain.pem");
-  const keyPath = join(STORAGE_DIR, "certs", DOMAIN, "privkey.pem");
+  const accountKeyPath = join(storageDir, "account.key");
+  const certPath = join(storageDir, "certs", DOMAIN, "fullchain.pem");
+  const keyPath = join(storageDir, "certs", DOMAIN, "privkey.pem");
 
   let last;
   for (let i = 0; i < maxSteps; i++) {
@@ -276,7 +168,9 @@ async function triggerUntilIssued({ maxSteps = 48, stepDelayMs = 100 } = {}) {
 
 async function assertTlsRejected(configName) {
   await stopNginz();
-  await startNginz(`tests/${MODULE}/${configName}`, MODULE);
+  rmSync(storageDir, { recursive: true, force: true });
+  const before = readFileSync(errorLogPath, "utf8").length;
+  await startNginz(`tests/${MODULE}/${configName}`, MODULE, variables);
   await waitForRunnerReady();
 
   // First call initializes the durable ACME session; subsequent calls attempt
@@ -288,9 +182,9 @@ async function assertTlsRejected(configName) {
   }
   await Bun.sleep(100);
 
-  const certPath = join(STORAGE_DIR, "certs", DOMAIN, "fullchain.pem");
+  const certPath = join(storageDir, "certs", DOMAIN, "fullchain.pem");
   expect(existsSync(certPath)).toBe(false);
-  const errorLog = readRunnerLog(ERROR_LOG);
+  const errorLog = readRunnerLog(errorLogPath).slice(before);
   expect(errorLog).toMatch(/certificate verify|certificate does not match|upstream SSL/i);
 }
 
@@ -321,36 +215,26 @@ function fetchClose(url, init = {}) {
   return fetch(url, { ...init, headers });
 }
 
-describe("acme module live Pebble integration", () => {
+describe.skipIf(!endpoint)("acme module live Pebble integration", () => {
   beforeAll(async () => {
-    await stopNginz();
-    ensureDockerAvailable();
-    ensureDockerImageAvailable(CHALLTESTSRV_IMAGE);
-    ensureDockerImageAvailable(PEBBLE_IMAGE);
-    // Drop orphans, then free host ports. Unit ACME mock uses :14001 so it no
-    // longer collides with Pebble :14000; leftovers are still docker-rm'd.
-    await freePebblePorts();
-    startChalltestsrv();
-    startPebble();
-    await waitForPebbleReady();
-    await startNginz(`tests/${MODULE}/nginx.live.conf`, MODULE);
+    await startServices();
+    await startNginz(`tests/${MODULE}/nginx.live.conf`, MODULE, variables);
     await waitForRunnerReady();
-  }, 300000);
+  }, 60000);
 
   afterAll(async () => {
-    await stopNginz();
-    stopAllAcmeContainers();
-    try { unlinkSync(PEBBLE_CA_HOST); } catch {}
-    for (const port of PEBBLE_PORTS) {
-      try { await ensurePortFree(port, 3000); } catch {}
+    try { await stopNginz(); }
+    finally {
+      cleanupHarnessRuntime(MODULE);
+      try { if (pebble) docker("rm", "-fv", pebble); }
+      finally { if (challenge) docker("rm", "-fv", challenge); }
     }
-    cleanupHarnessRuntime(MODULE);
   }, 30000);
 
   test("trigger-driven flow completes real HTTP-01 validation and stores artifacts", async () => {
-    const accountKeyPath = join(STORAGE_DIR, "account.key");
-    const certPath = join(STORAGE_DIR, "certs", DOMAIN, "fullchain.pem");
-    const keyPath = join(STORAGE_DIR, "certs", DOMAIN, "privkey.pem");
+    const accountKeyPath = join(storageDir, "account.key");
+    const certPath = join(storageDir, "certs", DOMAIN, "fullchain.pem");
+    const keyPath = join(storageDir, "certs", DOMAIN, "privkey.pem");
 
     const final = await triggerUntilIssued({ maxSteps: 48, stepDelayMs: 100 });
 
@@ -383,7 +267,7 @@ describe("acme module live Pebble integration", () => {
     expect(readFileSync(accountKeyPath, "utf8")).toBe(account);
     expect(readFileSync(keyPath, "utf8")).toBe(key);
 
-    const errorLog = readRunnerLog(join(process.cwd(), "tests", MODULE, "runtime", "logs", "error.log"));
+    const errorLog = readRunnerLog(errorLogPath);
     expect(errorLog).not.toContain("header already sent");
   }, 60000);
 
@@ -403,12 +287,12 @@ describe("acme module live Pebble integration", () => {
       "./zig-out/bin/nginz",
       "-t",
       "-p",
-      join(process.cwd(), "tests", MODULE, "runtime"),
+      runtimeDir(MODULE),
       "-c",
       join(process.cwd(), "tests", MODULE, "nginx.live-malformed-trust.conf"),
     ]);
     expect(result.exitCode).not.toBe(0);
-    const diagnostic = `${result.stdout}${result.stderr}${existsSync(ERROR_LOG) ? readFileSync(ERROR_LOG, "utf8") : ""}`;
+    const diagnostic = `${result.stdout}${result.stderr}${existsSync(errorLogPath) ? readFileSync(errorLogPath, "utf8") : ""}`;
     expect(diagnostic).toMatch(/certificate|PEM|SSL/i);
   }, 15000);
 });

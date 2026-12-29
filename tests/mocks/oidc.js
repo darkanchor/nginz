@@ -1,31 +1,9 @@
-import { spawnSync } from "bun";
 /**
  * Mock OIDC/OAuth2 Provider with RS256-signed ID tokens.
  */
 
+import { TEST_PORT_NUM } from "../ports.js";
 import { createHash, createPrivateKey, createPublicKey, randomBytes, sign } from "crypto";
-
-
-function killStaleListeners(port) {
-  try {
-    const ss = spawnSync(["ss", "-ltnp", `sport = :${port}`], {
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    const raw = ss.stdout;
-    const text = raw == null
-      ? ""
-      : typeof raw === "string"
-        ? raw
-        : Buffer.from(raw).toString();
-    for (const match of text.matchAll(/pid=(\d+)/g)) {
-      const pid = Number(match[1]);
-      if (pid > 0 && pid !== process.pid) {
-        try { process.kill(pid, "SIGKILL"); } catch {}
-      }
-    }
-  } catch {}
-}
 
 const PRIVATE_KEY_PEM = `-----BEGIN PRIVATE KEY-----
 MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC+d7npgnxZpnjy
@@ -77,9 +55,9 @@ export class OIDCMock {
     this.keyId = "test-key-1";
 
     this.registerClient("test-client", "test-secret", [
-      "http://localhost:8888/callback",
-      "http://localhost:8888/callback-oversized",
-      "http://127.0.0.1:8888/callback",
+      `http://localhost:${TEST_PORT_NUM}/callback`,
+      `http://localhost:${TEST_PORT_NUM}/callback-oversized`,
+      `http://127.0.0.1:${TEST_PORT_NUM}/callback`,
     ]);
 
     this.registerUser("user1", {
@@ -91,8 +69,8 @@ export class OIDCMock {
   }
 
   start() {
-    killStaleListeners(this.port);
     this.server = Bun.serve({
+      hostname: "127.0.0.1",
       port: this.port,
       fetch: (req) => this.handleRequest(req),
     });

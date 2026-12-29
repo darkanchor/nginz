@@ -8,6 +8,9 @@ import {
   privateDecrypt,
 } from "node:crypto";
 import {
+  fixturePort,
+  runtimeDir,
+  TEST_PORT_NUM,
   startNginz,
   stopNginz,
   cleanupRuntime,
@@ -43,7 +46,7 @@ function withRawGateway(rawResponseFactory, testFn) {
     });
 
     server.on("error", reject);
-    server.listen(19005, "127.0.0.1", async () => {
+    server.listen(fixturePort(19005), "127.0.0.1", async () => {
       try {
         await testFn();
         server.close((err) => (err ? reject(err) : resolve()));
@@ -59,7 +62,7 @@ function httpRequest(options, steps) {
     const req = http.request(
       {
         host: "127.0.0.1",
-        port: 8888,
+        port: TEST_PORT_NUM,
         path: "/notify",
         method: "POST",
         ...options,
@@ -99,7 +102,7 @@ function httpRequestWithContinue(options, body) {
     const req = http.request(
       {
         host: "127.0.0.1",
-        port: 8888,
+        port: TEST_PORT_NUM,
         path: "/notify",
         method: "POST",
         ...options,
@@ -468,7 +471,7 @@ describe("wechatpay module", () => {
         const reply = await res.json();
         expect(reply.status).toBe(502);
         expect(reply.verification).toBe("unverified");
-        const log = readFileSync(join(process.cwd(), "tests/wechatpay/runtime/logs/error.log"), "utf8");
+        const log = readFileSync(join(runtimeDir("wechatpay"), "logs/error.log"), "utf8");
         expect(log).not.toContain("header already sent");
         expect(log).not.toContain("pending events while closing request");
       });

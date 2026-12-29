@@ -1,10 +1,13 @@
 import { spawn, spawnSync } from "bun";
-import { mkdirSync, rmSync, existsSync, openSync, closeSync, unlinkSync } from "fs";
-import { join, isAbsolute } from "path";
+import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync, openSync, closeSync, unlinkSync } from "fs";
+import { dirname, join, resolve } from "path";
+import { TEST_PORT_NUM, renderPorts } from "./ports.js";
+import { reserveRefusedPort } from "./refused-port.js";
+export { MOCK_PORTS, TEST_PORT_NUM, fixturePort } from "./ports.js";
 
-let nginzProcess = null;
+let active;
 const NGINZ_BIN = "./zig-out/bin/nginz";
-const TEST_PORT = 8888;
+const TEST_PORT = TEST_PORT_NUM;
 export const DEFAULT_PERF_OPTIMIZE = "ReleaseSafe";
 const BUILD_LOCK_PATH = join(process.cwd(), ".zig-build.lock");
 
@@ -25,11 +28,6 @@ function zigVersion(zig) {
     return null;
   }
 }
-
-// Ports nginx itself binds in test configs (not Bun mock servers). Freeing
-// mock ports (190xx / 16xxx) here would kill the test process that already
-// started createHTTPMock() in beforeAll.
-const NGINX_LISTEN_PORTS = [8888, 8889, 8891, 8892, 8895];
 
 function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -97,234 +95,136 @@ export function ensureBuild() {
   }
 }
 
-// Create isolated runtime directory for a module
-function createRuntimeDir(moduleName) {
-  const runtimeDir = join(process.cwd(), "tests", moduleName, "runtime");
-  if (existsSync(runtimeDir)) {
-    rmSync(runtimeDir, { recursive: true });
+const runtimes = new Map();
+
+// Keep the same prefix through deliberate restarts (e.g. journal recovery).
+// Only remove directories created by this process, never another checkout's run.
+export function runtimeDir(moduleName) {
+  if (!runtimes.has(moduleName)) {
+    const parent = join(process.cwd(), "tests", moduleName);
+    mkdirSync(parent, { recursive: true });
+    const dir = mkdtempSync(join(parent, "runtime-"));
+    runtimes.set(moduleName, dir);
+    mkdirSync(join(dir, "logs"));
   }
-  mkdirSync(runtimeDir, { recursive: true });
-  mkdirSync(join(runtimeDir, "logs"), { recursive: true });
-  return runtimeDir;
+  return runtimes.get(moduleName);
 }
 
-// Start nginz with given config
-export async function startNginz(configPath, moduleName) {
-  for (const port of NGINX_LISTEN_PORTS) {
-    await ensurePortFree(port);
-  }
-  const runtimeDir = createRuntimeDir(moduleName);
-  const absConfig = isAbsolute(configPath)
-    ? configPath
-    : join(process.cwd(), configPath);
-
-  nginzProcess = spawn([NGINZ_BIN, "-c", absConfig, "-p", runtimeDir], {
-    stdout: "inherit",
-    stderr: "inherit",
-    cwd: process.cwd(),
-    env: process.env,
-  });
-
-  await waitForPort(TEST_PORT);
-  return runtimeDir;
+export function cleanupRuntime(moduleName) {
+  const dir = runtimes.get(moduleName);
+  runtimes.delete(moduleName);
+  if (dir && !process.env.KEEP_LOGS) rmSync(dir, { recursive: true, force: true });
 }
 
-// Stop nginz (fast shutdown so open connections from timed-out tests don't block)
-export async function stopNginz() {
-  const port = TEST_PORT;
-  if (nginzProcess) {
-    const proc = nginzProcess;
-    nginzProcess = null;
-    try {
-      proc.kill("SIGTERM");
-    } catch {}
-    const killTimer = setTimeout(() => {
-      try {
-        proc.kill("SIGKILL");
-      } catch {}
-    }, 2000);
-    try {
-      await proc.exited;
-    } catch {}
-    clearTimeout(killTimer);
+function writeConfig(run, reload = false) {
+  // Keep the config beside its source so relative keys, imports and includes
+  // still resolve from nginx's configuration prefix. Reread it on SIGHUP.
+  let config = readFileSync(run.source, "utf8").replace(
+    /^\s*include (capacity-[\w-]+\.conf);/gm,
+    (_, file) => readFileSync(join(dirname(run.source), file), "utf8"),
+  );
+  config = renderPorts(config).replaceAll("@RUNTIME@", () => run.dir);
+  if (config.includes("@REFUSED_PORT@")) {
+    run.refused ??= reserveRefusedPort();
+    config = config.replaceAll("@REFUSED_PORT@", String(run.refused.port));
   }
+  for (const [key, value] of Object.entries(run.variables)) {
+    config = config.replaceAll(`@${key}@`, () => String(value));
+  }
+  if (!/(^|[;\n])\s*pid\s+/m.test(config)) config = "pid logs/nginx.pid;\n" + config;
+  const fd = openSync(run.file, reload ? "w" : "wx", 0o600);
+  run.created = true;
+  try { writeFileSync(fd, config); } finally { closeSync(fd); }
+}
+
+export async function startNginz(configPath, moduleName, variables = {}) {
+  if (active) throw new Error("Previous test nginz is still running");
+  const source = resolve(configPath);
+  const dir = runtimeDir(moduleName);
+  const file = join(dirname(source), `.nginz-${crypto.randomUUID()}.conf`);
+  const run = { source, file, dir, variables };
   try {
-    await waitForPortFree(port, 5000);
-  } catch {}
+    writeConfig(run);
+    run.proc = spawn([NGINZ_BIN, "-c", file, "-p", dir], {
+      detached: true, stdout: "inherit", stderr: "inherit", cwd: process.cwd(), env: process.env,
+    });
+    active = run;
+    await waitForPort(TEST_PORT);
+    return dir;
+  } catch (error) {
+    if (active) await stopNginz();
+    else {
+      run.refused?.close();
+      if (run.created) rmSync(file, { force: true });
+    }
+    cleanupRuntime(moduleName);
+    throw error;
+  }
+}
+
+export async function stopNginz() {
+  if (!active) return;
+  const { proc, file, refused } = active;
+  active = null;
+  try {
+    // A reload may leave a worker holding the listener after its master dies.
+    // Only target this test's private process group, created via detached.
+    const killGroup = () => {
+      try { process.kill(-proc.pid, "SIGKILL"); }
+      catch (error) { if (error.code !== "ESRCH") throw error; }
+    };
+    proc.kill("SIGTERM");
+    const timer = setTimeout(killGroup, 3000);
+    try { await proc.exited; } finally { clearTimeout(timer); }
+    killGroup();
+  } finally {
+    refused?.close();
+    if (!process.env.KEEP_LOGS) rmSync(file, { force: true });
+  }
 }
 
 export async function reloadNginz() {
-  if (!nginzProcess) throw new Error("nginz is not running");
-  nginzProcess.kill("SIGHUP");
-  // The listening socket remains available throughout reload. Give the new
-  // generation time to start while old workers drain in-flight requests.
+  if (!active) throw new Error("nginz is not running");
+  writeConfig(active, true);
+  active.proc.kill("SIGHUP");
+  // Allow retiring workers to drain in-flight requests.
   await Bun.sleep(200);
   await waitForPort(TEST_PORT);
 }
 
-// Wait until nothing is listening on the port (previous nginx fully gone)
-export async function waitForPortFree(port, timeout = 10000) {
-  const start = Date.now();
-  while (Date.now() - start < timeout) {
-    try {
-      await Bun.connect({
-        hostname: "127.0.0.1",
-        port,
-        socket: { data() {}, open(s) { s.end(); }, close() {}, error() {} },
-      });
-      // Still accepting connections — wait and retry.
-      await Bun.sleep(50);
-    } catch {
-      return;
-    }
-  }
-  throw new Error(`Timeout waiting for port ${port} to become free`);
-}
-
-function ssListenText(port) {
-  // Prefer unprivileged ss; fall back to sudo (often NOPASSWD only for docker,
-  // so this may still omit root pids — callers must also docker-rm host-net
-  // containers by name).
-  for (const cmd of [
-    ["ss", "-ltnp", `sport = :${port}`],
-    ["sudo", "-n", "ss", "-ltnp", `sport = :${port}`],
-  ]) {
-    try {
-      const ss = spawnSync(cmd, { stdout: "pipe", stderr: "ignore" });
-      if (ss.exitCode !== 0 && ss.exitCode != null) continue;
-      const raw = ss.stdout;
-      return raw == null
-        ? ""
-        : typeof raw === "string"
-          ? raw
-          : Buffer.from(raw).toString();
-    } catch {}
-  }
-  return "";
-}
-
-function killListenersOnPort(port) {
-  // Only kill LISTEN-side processes (ss -ltnp). Do NOT use `fuser -k`:
-  // fuser also targets clients connected to the port, which would SIGKILL
-  // the bun test process itself while it still has sockets open to nginx.
-  try {
-    const text = ssListenText(port);
-    for (const match of text.matchAll(/pid=(\d+)/g)) {
-      const pid = Number(match[1]);
-      if (pid > 0 && pid !== process.pid) {
-        try {
-          process.kill(pid, "SIGKILL");
-          continue;
-        } catch (error) {
-          if (error?.code !== "EPERM") continue;
-        }
-        // Root-owned host-network docker may require elevated kill; -n avoids
-        // hanging on a password prompt when sudo is not passwordless.
-        try {
-          spawnSync(["sudo", "-n", "kill", "-9", String(pid)], {
-            stdout: "ignore",
-            stderr: "ignore",
-          });
-        } catch {}
-      }
-    }
-  } catch {}
-}
-
-// True only when this process can actually bind the port (connect probes lie
-// for same-process listeners and some dual-stack edge cases).
-function tryBindPort(port) {
-  try {
-    const server = Bun.serve({
-      port,
-      fetch() {
-        return new Response("");
-      },
-    });
-    try {
-      server.stop(true);
-    } catch {
-      try {
-        server.stop();
-      } catch {}
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-// Host-network ACME Pebble/challtestsrv leftovers pin :14000/:15000/:8053.
-// ss often hides their pids without root; docker rm is the reliable cleanup.
-// Never use interactive `sudo docker` here — a password prompt hangs spawnSync
-// and trips the bun hook timeout. Prefer passwordless `sudo -n` or bare docker.
-export function stopAcmeDockerContainers() {
-  const dockerBins = [
-    ["docker"],
-    ["sudo", "-n", "docker"],
-  ];
-  for (const docker of dockerBins) {
-    try {
-      const listed = spawnSync(
-        [...docker, "ps", "-aq", "--filter", "name=nginz-acme"],
-        { stdout: "pipe", stderr: "ignore" },
-      );
-      if (listed.exitCode !== 0 && listed.exitCode != null) continue;
-      const raw = listed.stdout;
-      const text = raw == null
-        ? ""
-        : typeof raw === "string"
-          ? raw
-          : Buffer.from(raw).toString();
-      const ids = text.trim().split(/\s+/).filter(Boolean);
-      for (const id of ids) {
-        try {
-          spawnSync([...docker, "rm", "-f", id], {
-            stdout: "ignore",
-            stderr: "ignore",
-          });
-        } catch {}
-      }
-      // A successful docker client invocation is enough; empty id list is fine.
-      return;
-    } catch {}
-  }
-}
-
-// Free a TCP port for reuse. Prefer a real bind probe over connect-only checks.
-export async function ensurePortFree(port, timeout = 10000) {
+// Wait for a previous Bun mock to release its listener without signalling
+// other processes or changing their containers.
+export async function ensurePortFree(port, timeout = 5000) {
   const deadline = Date.now() + timeout;
-  // ACME live suite ports: always drop known host-network containers first.
-  if (port === 14000 || port === 15000 || port === 8053) {
-    stopAcmeDockerContainers();
-  }
-  while (Date.now() < deadline) {
-    killListenersOnPort(port);
-    if (tryBindPort(port)) {
-      // Let the probe socket fully release before the real server binds.
-      await Bun.sleep(30);
-      if (tryBindPort(port)) return;
+  while (true) {
+    try {
+      const probe = Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {} } });
+      probe.stop(true);
+      return;
+    } catch (error) {
+      if (error.code !== "EADDRINUSE" || Date.now() >= deadline) throw error;
+      await Bun.sleep(25);
     }
-    if (port === 14000 || port === 15000 || port === 8053) {
-      stopAcmeDockerContainers();
-    }
-    await Bun.sleep(50);
   }
-  throw new Error(`Timeout waiting for port ${port} to become free`);
 }
 
 // Wait for port to be available
 async function waitForPort(port, timeout = 10000) {
   const start = Date.now();
   while (Date.now() - start < timeout) {
+    if (active.proc.exitCode !== null || active.proc.signalCode) {
+      const log = readFileSync(join(active.dir, "logs/error.log"), "utf8");
+      throw new Error(`nginz exited before readiness\n${log.slice(-2000)}`);
+    }
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 100);
-      await fetch(`http://localhost:${port}/`, {
-        signal: controller.signal,
+      // nginx writes its PID only after successfully binding the listeners.
+      const pid = readFileSync(join(active.dir, "logs/nginx.pid"), "utf8");
+      if (Number(pid) !== active.proc.pid) throw new Error("waiting for nginx pid");
+      const response = await fetch(`http://127.0.0.1:${port}/`, {
+        signal: AbortSignal.timeout(500), redirect: "manual",
         headers: { Connection: "close" },
       });
-      clearTimeout(timeoutId);
+      await response.body?.cancel();
       return;
     } catch {
       await Bun.sleep(50);
@@ -358,41 +258,14 @@ export async function waitForTCPPort(port, timeout = 10000) {
   throw new Error(`Timeout waiting for TCP port ${port}`);
 }
 
-// Clean up runtime directory
-// Set KEEP_LOGS=1 to preserve runtime dir for debugging failed tests.
-export function cleanupRuntime(moduleName) {
-  if (process.env.KEEP_LOGS) return;
-  const runtimeDir = join(process.cwd(), "tests", moduleName, "runtime");
-  if (existsSync(runtimeDir)) {
-    rmSync(runtimeDir, { recursive: true });
-  }
-}
-
-// Default ports for mock servers.
-// ACME unit mock uses 14001 — NOT 14000. Live Pebble (acme.container.test.js)
-// binds host-network :14000; sharing that port with the Bun mock caused
-// cross-suite EADDRINUSE flakes that ensurePortFree could not always clear
-// (root docker listeners often have no pid in unprivileged `ss`).
-export const MOCK_PORTS = {
-  REDIS: 16379,
-  POSTGRES: 15432,
-  CONSUL: 18500,
-  OIDC: 19000,
-  ACME: 14001,
-  HTTP: 19001,
-  HTTP_UPSTREAM_1: 19002,
-  HTTP_UPSTREAM_2: 19003,
-};
-
-// Free mock listen ports before bind. njs/subrequest suites all share these
-// fixed ports across many test files; a slow Bun.serve stop leaves EADDRINUSE.
+// Some suites reuse a mock between describes. Wait for Bun to release it.
 export async function prepareMockPorts(...ports) {
   for (const port of ports) {
     await ensurePortFree(port, 5000);
   }
 }
 
-// Ordered teardown for modules that own nginz + Bun mocks on fixed ports.
+// Ordered teardown for modules that own nginz and Bun mocks.
 // Stop nginz first (drops upstream sockets), then mocks, then free ports so
 // the next suite's create*Mock can bind immediately.
 export async function teardownModule(moduleName, mocks = [], ports = []) {
@@ -486,5 +359,4 @@ export function createMockManager() {
   return new MockManager();
 }
 
-export const TEST_PORT_NUM = TEST_PORT;
-export const TEST_URL = `http://localhost:${TEST_PORT}`;
+export const TEST_URL = `http://127.0.0.1:${TEST_PORT}`;

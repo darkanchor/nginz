@@ -4,7 +4,7 @@ import { dockerCommand } from "../docker.js";
 // Host role is orchestration only (Bun + Docker). Build, nginz, nft, and curl all
 // run inside the container so host Zig/glibc/nftables do not affect results.
 const IMAGE = "nginz-nftset-test:zig-0.17.0";
-const CONTAINER = `nginz-nftset-${Date.now()}`;
+let container;
 // All build + runtime paths live on the container filesystem. The host tree is
 // mounted read-only at /src and copied to /workdir so patches/build never touch the host.
 const SRC_MOUNT = "/src";
@@ -44,7 +44,7 @@ function dockerStreaming(...args) {
 }
 
 function dockerExec(command) {
-  return docker("exec", CONTAINER, "bash", "-lc", command);
+  return docker("exec", container, "bash", "-lc", command);
 }
 
 function imageHasZig() {
@@ -80,12 +80,9 @@ function ensureImage() {
 }
 
 function startContainer() {
-  docker(
-    "run",
-    "--rm",
-    "-d",
-    "--name",
-    CONTAINER,
+  container = docker(
+    "create",
+    "--pull=never",
     "--cap-add",
     "NET_ADMIN",
     "--cap-add",
@@ -96,7 +93,8 @@ function startContainer() {
     "-w",
     BUILD_ROOT,
     IMAGE,
-  );
+  ).stdout.trim();
+  docker("start", container);
 }
 
 function materializeBuildTree() {
@@ -106,7 +104,7 @@ function materializeBuildTree() {
       "set -euo pipefail",
       `rm -rf ${BUILD_ROOT}`,
       `mkdir -p ${BUILD_ROOT}`,
-      `tar -C ${SRC_MOUNT} --exclude=.zig-cache --exclude=zig-out --exclude=.git -cf - . | tar -C ${BUILD_ROOT} -xf -`,
+      `tar -C ${SRC_MOUNT} --exclude=.zig-cache --exclude=zig-out --exclude=.git --exclude=objs -cf - build.zig project src submodules tools tests/nftset/nginx.container.conf tests/nftset/nftables.conf | tar -C ${BUILD_ROOT} -xf -`,
       `cd ${BUILD_ROOT}`,
       "test -f build.zig",
     ].join(" && "),
@@ -115,7 +113,7 @@ function materializeBuildTree() {
 
 function stopContainer() {
   try {
-    docker("rm", "-f", CONTAINER);
+    if (container) docker("rm", "-fv", container);
   } catch {
     // container may already be gone
   }
@@ -227,10 +225,16 @@ function nft(command) {
   return dockerExec(`nft ${command}`);
 }
 
-ensureImage();
+let available = true;
+try { dockerCommand(); }
+catch {
+  available = false;
+  console.warn("[nftset] skipped: Docker is unavailable");
+}
 
-describe("nftset-nginx-module container integration", () => {
+describe.skipIf(!available)("nftset-nginx-module container integration", () => {
   beforeAll(async () => {
+    ensureImage();
     startContainer();
     materializeBuildTree();
     buildNginzInContainer();
@@ -240,7 +244,7 @@ describe("nftset-nginx-module container integration", () => {
   }, 600000);
 
   afterAll(async () => {
-    stopNginzInContainer();
+    if (container) stopNginzInContainer();
     stopContainer();
   }, 60000);
 

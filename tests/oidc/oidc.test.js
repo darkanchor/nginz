@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
+  runtimeDir,
+  MOCK_PORTS,
   cleanupRuntime,
   createOIDCMock,
   startNginz,
@@ -73,7 +75,11 @@ function fetchClose(url, init = {}) {
 
 describe("oidc module", () => {
   beforeAll(async () => {
-    oidcMock = createOIDCMock(9999);
+    oidcMock = createOIDCMock(MOCK_PORTS.OIDC);
+    for (const name of ["discovery.json", "discovery-oversized.json"]) {
+      const metadata = await Bun.file(`${import.meta.dir}/${name}`).text();
+      await Bun.write(`${runtimeDir(MODULE)}/${name}`, metadata.replaceAll("http://127.0.0.1:9999", oidcMock.issuer));
+    }
     await startNginz(`tests/${MODULE}/nginx.conf`, MODULE);
   });
 
@@ -96,7 +102,7 @@ describe("oidc module", () => {
       expect(res.status).toBe(302);
 
       const location = new URL(res.headers.get("location"));
-      expect(location.origin).toBe("http://127.0.0.1:9999");
+      expect(location.origin).toBe(oidcMock.issuer);
       expect(location.pathname).toBe("/authorize");
       expect(location.searchParams.get("response_type")).toBe("code");
       expect(location.searchParams.get("client_id")).toBe("test-client");
@@ -162,7 +168,7 @@ describe("oidc module", () => {
   describe("secure token validation", () => {
     test("successful signed-token flow creates a session and clears state", async () => {
       const { callbackRes, setCookie } = await createSession();
-      expect(callbackRes.headers.get("location")).toBe("http://localhost:8888/protected");
+      expect(callbackRes.headers.get("location")).toBe(`${TEST_URL}/protected`);
       expect(setCookie).toContain("oidc_session=");
       expect(setCookie).toContain("oidc_state=; Path=/; Max-Age=0");
     });
@@ -186,7 +192,7 @@ describe("oidc module", () => {
     });
 
     test("wrong issuer is rejected", async () => {
-      const flow = await beginFlow("/protected", { issuer: "http://127.0.0.1:9999/wrong" });
+      const flow = await beginFlow("/protected", { issuer: `${oidcMock.issuer}/wrong` });
       const res = await finishFlow(flow);
       expect(res.status).toBe(400);
       expect(await res.text()).toContain("Failed to validate id_token");
@@ -222,7 +228,7 @@ describe("oidc module", () => {
 
     test("authorization flow survives original URIs containing quotes", async () => {
       const { callbackRes } = await createSession("/protected-quote%22path");
-      expect(callbackRes.headers.get("location")).toBe('http://localhost:8888/protected-quote"path');
+      expect(callbackRes.headers.get("location")).toBe(`${TEST_URL}/protected-quote"path`);
     });
   });
 

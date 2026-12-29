@@ -1,4 +1,3 @@
-import { spawnSync } from "bun";
 /**
  * Mock ACME (Let's Encrypt) server
  * Implements RFC 8555 ACME protocol for testing certificate automation
@@ -6,70 +5,7 @@ import { spawnSync } from "bun";
 
 import { randomBytes } from "crypto";
 
-
-function killStaleListeners(port) {
-  for (const cmd of [
-    ["ss", "-ltnp", `sport = :${port}`],
-    ["sudo", "-n", "ss", "-ltnp", `sport = :${port}`],
-  ]) {
-    try {
-      const ss = spawnSync(cmd, { stdout: "pipe", stderr: "ignore" });
-      const raw = ss.stdout;
-      const text = raw == null
-        ? ""
-        : typeof raw === "string"
-          ? raw
-          : Buffer.from(raw).toString();
-      for (const match of text.matchAll(/pid=(\d+)/g)) {
-        const pid = Number(match[1]);
-        if (pid > 0 && pid !== process.pid) {
-          try {
-            process.kill(pid, "SIGKILL");
-          } catch {}
-          try {
-            spawnSync(["sudo", "-n", "kill", "-9", String(pid)], {
-              stdout: "ignore",
-              stderr: "ignore",
-            });
-          } catch {}
-        }
-      }
-    } catch {}
-  }
-}
-
-function stopStaleAcmeDocker() {
-  // Live Pebble suite uses host networking. Orphans must not pin ports for the
-  // next run; docker rm is reliable even when unprivileged ss hides pids.
-  // Do not use interactive `sudo docker` — password prompts hang beforeAll.
-  for (const docker of [["sudo", "-n", "docker"], ["docker"]]) {
-    try {
-      const listed = spawnSync(
-        [...docker, "ps", "-aq", "--filter", "name=nginz-acme"],
-        { stdout: "pipe", stderr: "ignore" },
-      );
-      if (listed.exitCode !== 0 && listed.exitCode != null) continue;
-      const raw = listed.stdout;
-      const text = raw == null
-        ? ""
-        : typeof raw === "string"
-          ? raw
-          : Buffer.from(raw).toString();
-      for (const id of text.trim().split(/\s+/).filter(Boolean)) {
-        try {
-          spawnSync([...docker, "rm", "-f", id], {
-            stdout: "ignore",
-            stderr: "ignore",
-          });
-        } catch {}
-      }
-      return;
-    } catch {}
-  }
-}
-
 export class ACMEMock {
-  // Default 14001: keep unit mock off Pebble's host-network :14000.
   constructor(port = 14001) {
     this.port = port;
     this.server = null;
@@ -90,8 +26,8 @@ export class ACMEMock {
   }
 
   start() {
-    killStaleListeners(this.port);
     this.server = Bun.serve({
+      hostname: "127.0.0.1",
       port: this.port,
       fetch: (req) => this.handleRequest(req),
     });
@@ -585,29 +521,6 @@ Mock issuer certificate
   }
 }
 
-function sleepSync(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
 export function createACMEMock(port = 14001) {
-  // Retry bind: sequential describes share mock ports and Bun.serve
-  // can briefly reject re-bind after stop(true).
-  stopStaleAcmeDocker();
-  let lastError = null;
-  for (let attempt = 0; attempt < 12; attempt++) {
-    if (attempt > 0) {
-      killStaleListeners(port);
-      sleepSync(40 * attempt);
-    } else {
-      killStaleListeners(port);
-    }
-    try {
-      return new ACMEMock(port).start();
-    } catch (error) {
-      lastError = error;
-      const msg = String(error?.message || error);
-      if (!/EADDRINUSE|in use/i.test(msg)) break;
-    }
-  }
-  throw lastError ?? new Error(`Failed to start ACME mock on port ${port}`);
+  return new ACMEMock(port).start();
 }

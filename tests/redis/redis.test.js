@@ -1,6 +1,7 @@
 import { expectInvalidLocation } from "../check-location-config.js";
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
 import {
+  fixturePort,
   ensureBuild,
   startNginz,
   stopNginz,
@@ -783,7 +784,7 @@ describe("variable keys and upstream deadlines", () => {
   test("a stalled AUTH times out before any mutation is sent", async () => {
     let bytes = "";
     const listener = Bun.listen({
-      hostname: "127.0.0.1", port: 16381,
+      hostname: "127.0.0.1", port: fixturePort(16381),
       socket: { data(_, chunk) { bytes += chunk.toString(); } },
     });
     try {

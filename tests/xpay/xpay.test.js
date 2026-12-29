@@ -6,7 +6,7 @@ import { resolve, join } from 'node:path';
 import http from 'node:http';
 import net from 'node:net';
 import tls from 'node:tls';
-import { startNginz, stopNginz, cleanupRuntime, createHTTPMock, reloadNginz, TEST_URL } from '../harness.js';
+import { fixturePort, runtimeDir, startNginz, stopNginz, cleanupRuntime, createHTTPMock, reloadNginz, TEST_URL } from '../harness.js';
 
 const TOKEN = 'xpay-test-token+/=&?# 空格';
 const LIVE_KEY = 'xpay-test-live-key';
@@ -88,7 +88,7 @@ async function rawGateway(chunks, fn) {
             socket.end();
         });
     });
-    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(19005, '127.0.0.1', resolve); });
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(fixturePort(19005), '127.0.0.1', resolve); });
     try { await fn(() => count); } finally {
         for (const socket of sockets) socket.destroy();
         await new Promise((resolve) => server.close(resolve));
@@ -97,14 +97,14 @@ async function rawGateway(chunks, fn) {
 
 describe('XPay pass-through', () => {
     beforeAll(async () => {
-        mock = createHTTPMock(19001);
+        mock = createHTTPMock(fixturePort(19001));
         await startNginz('tests/xpay/nginx.conf', 'xpay');
     });
     beforeEach(() => mock.reset());
     afterAll(async () => {
         await stopNginz();
         mock.stop();
-        const log = readFileSync('tests/xpay/runtime/logs/error.log', 'utf8');
+        const log = readFileSync(`${runtimeDir("xpay")}/logs/error.log`, 'utf8');
         const failures = log.split('\n').filter(line => /\[alert\]|\[crit\]|header already sent|pending events while closing request|exited on signal/.test(line));
         expect(failures).toEqual([]);
         cleanupRuntime('xpay');
@@ -128,7 +128,7 @@ describe('XPay pass-through', () => {
         expect(observed.headers.authorization).toBeUndefined();
         expect(observed.headers.cookie).toBeUndefined();
         expect(observed.headers['wechatpay-serial']).toBeUndefined();
-        expect(observed.headers.host).toBe('127.0.0.1:19001');
+        expect(observed.headers.host).toBe(`127.0.0.1:${fixturePort(19001)}`);
     });
 
     test('accepts escaped environment keys and preserves JSON whitespace and number spellings', async () => {
@@ -286,7 +286,7 @@ describe('XPay pass-through', () => {
             const server = tls.createServer({ key: readFileSync(join(dir, 'key.pem')), cert: readFileSync(join(dir, 'cert.pem')) },
                 (socket) => socket.on('data', () => requests++));
             server.on('tlsClientError', () => {});
-            await new Promise((resolve) => server.listen(19005, '127.0.0.1', resolve));
+            await new Promise((resolve) => server.listen(fixturePort(19005), '127.0.0.1', resolve));
             try {
                 const result = await call('{"env":0}', '/xpay/tls');
                 expect(result.status).toBe(502);
@@ -316,7 +316,7 @@ describe('XPay pass-through', () => {
             socket.on('close', () => sockets.delete(socket));
             socket.once('data', () => { count++; });
         });
-        await new Promise((resolve) => server.listen(19005, '127.0.0.1', resolve));
+        await new Promise((resolve) => server.listen(fixturePort(19005), '127.0.0.1', resolve));
         try {
             const started = Date.now();
             const result = await call('{"env":0}', '/xpay/raw');
@@ -417,7 +417,7 @@ describe('XPay key rotation', () => {
                     wechatpay_xpay_proxy_pass http://127.0.0.1:19001;
                 } }
             }`);
-        mock = createHTTPMock(19001);
+        mock = createHTTPMock(fixturePort(19001));
         await startNginz(join(dir, 'nginx.conf'), 'xpay-rotation');
     });
     afterAll(async () => {
@@ -433,7 +433,7 @@ describe('XPay key rotation', () => {
         expect((await (await post('/xpay/query_order')).json()).signature).toBe(before);
         writeFileSync(join(dir, 'live.key'), 'after-reload');
         expect((await (await post('/xpay/query_order')).json()).signature).toBe(before);
-        const logPath = 'tests/xpay-rotation/runtime/logs/error.log';
+        const logPath = `${runtimeDir("xpay-rotation")}/logs/error.log`;
         const oldWorkers = [...readFileSync(logPath, 'utf8').matchAll(/start worker process (\d+)/g)].map((m) => m[1]);
         expect(oldWorkers.length).toBeGreaterThan(0);
         await reloadNginz();

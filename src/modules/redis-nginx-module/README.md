@@ -345,13 +345,13 @@ These variables expose per-request Redis state to `nginz-njs` scripted modules w
 bun test tests/redis/redis.test.js
 ```
 
-**Container tests** (`redis.container.test.js`) run against a real Redis instance for integration testing. Requires a running Redis Docker container:
+**Container tests** (`redis.container.test.js`) create an isolated Redis server
+from a local image, discover its published loopback port, and remove the
+test container after the run. Set `REDIS_TEST_IMAGE` to select a local mirror.
+Missing Docker access or the selected image produces a visible skip.
 
 ```bash
-# Start Redis container (one-time setup)
-sudo docker run -d --name redis-nginz-test -p 6379:6379 redis:8.6.2-trixie
-
-# Run container tests
+docker pull redis:8.6.2-trixie
 bun test tests/redis/redis.container.test.js
 ```
 

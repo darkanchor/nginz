@@ -1,36 +1,17 @@
 import { spawnSync } from "bun";
 import { describe, test, expect, beforeAll, afterAll } from "bun:test";
-import { existsSync, mkdirSync, rmSync } from "fs";
 import { join } from "path";
 import {
   startNginz,
   stopNginz,
   cleanupRuntime,
+  runtimeDir,
   TEST_URL,
 } from "../harness.js";
 
 const MODULE = "worker-events";
 
-function createConfigTestRuntime(name) {
-  const runtimeDir = join(process.cwd(), "tests", MODULE, `runtime-${name}`);
-  if (existsSync(runtimeDir)) {
-    rmSync(runtimeDir, { recursive: true });
-  }
-  mkdirSync(join(runtimeDir, "logs"), { recursive: true });
-  return runtimeDir;
-}
-
-function cleanupConfigTestRuntime(name) {
-  const runtimeDir = join(process.cwd(), "tests", MODULE, `runtime-${name}`);
-  if (existsSync(runtimeDir)) {
-    rmSync(runtimeDir, { recursive: true });
-  }
-}
-
 function expectConfigTestFailure(configName, expectedMessage) {
-  const runtimeName = `config-${configName.replace(/[^a-z0-9]/gi, "-")}`;
-  const runtimeDir = createConfigTestRuntime(runtimeName);
-
   try {
     const result = spawnSync({
       cmd: [
@@ -39,7 +20,7 @@ function expectConfigTestFailure(configName, expectedMessage) {
         "-c",
         join(process.cwd(), "tests", MODULE, configName),
         "-p",
-        runtimeDir,
+        runtimeDir(MODULE),
       ],
       cwd: process.cwd(),
       stdout: "pipe",
@@ -52,7 +33,7 @@ function expectConfigTestFailure(configName, expectedMessage) {
     expect(output).toContain("test failed");
     expect(output).toContain(expectedMessage);
   } finally {
-    cleanupConfigTestRuntime(runtimeName);
+    cleanupRuntime(MODULE);
   }
 }
 

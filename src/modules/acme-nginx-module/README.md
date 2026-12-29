@@ -24,7 +24,7 @@ Trigger-driven HTTP-01 certificate issuance and opt-in renewal using ACME (RFC 8
 - [x] Trigger endpoint (`/.well-known/acme-trigger`) to initiate ACME flow
 - [x] Upstream integration skeleton (callbacks implemented)
 - [x] End-to-end mock ACME issuance through account initialization, challenge registration, authorization polling, finalization, and persisted `fullchain.pem` / `privkey.pem` output
-- [x] Docker-backed live HTTP-01 issuance against Pebble + challtestsrv, including real validation on port 80 and persisted `account.key` / `fullchain.pem` / `privkey.pem` output
+- [x] Docker-backed live HTTP-01 issuance against Pebble + challtestsrv, including real validation on a dynamically assigned port and persisted `account.key` / `fullchain.pem` / `privkey.pem` output
 
 #### Current Limitations
 - The scheduler must handle transport failures and terminal errors.
@@ -540,18 +540,15 @@ problem.
 
 ### Testing Strategy
 
-Use [Pebble](https://github.com/letsencrypt/pebble) as mock ACME server:
-- Lightweight test CA
-- Fast certificate issuance
-- No rate limiting
-- Configurable validation
+The live suite starts [Pebble](https://github.com/letsencrypt/pebble)
+and its DNS challenge service on a local Docker bridge. The suite publishes
+temporary loopback ports and removes its containers during teardown. To
+prepare the local images and run the tests, use
 
 ```bash
-# Start Pebble for testing
-docker run -p 14000:14000 letsencrypt/pebble
-
-# Run integration tests
-ACME_SERVER=https://localhost:14000/dir bun test tests/acme/
+docker pull ghcr.io/letsencrypt/pebble:latest
+docker pull ghcr.io/letsencrypt/pebble-challtestsrv:latest
+bun test tests/acme/
 ```
 
 ### ACME Server URLs

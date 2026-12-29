@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { privateCA } from "../private-ca.js";
-import { startNginz, reloadNginz, stopNginz, cleanupRuntime, TEST_URL } from "../harness.js";
+import { fixturePort, startNginz, reloadNginz, stopNginz, cleanupRuntime, TEST_URL } from "../harness.js";
 
 const get = path => fetch(TEST_URL + path, { headers: { Connection: "close" } });
 async function until(predicate) {
@@ -30,7 +30,7 @@ test("two workers share one verified Consul poll through reload and preserve mem
       if (mode === "bad row") return Response.json([{ Service: {} }]);
       if (mode === "trailing") return new Response("[] invalid");
       if (mode === "empty") return Response.json([]);
-      return Response.json([{ Service: { Address: "127.0.0.1", Port: 19002 } }]);
+      return Response.json([{ Service: { Address: "127.0.0.1", Port: fixturePort(19002) } }]);
     },
   });
   const write = (name = "consul.test", trust = true) => writeFileSync(config, `daemon off;
@@ -49,7 +49,7 @@ http {
       dynamic_upstreams_api;
       dynamic_upstreams_target service;
       dynamic_upstreams_source consul;
-      dynamic_upstreams_consul_address 127.0.0.1:${server.port};
+      dynamic_upstreams_consul_address 127.0.0.1:@CONSUL_PORT@;
       dynamic_upstreams_consul_tls on;
       dynamic_upstreams_consul_tls_name ${name};
       ${trust ? "dynamic_upstreams_consul_trusted_certificate " + dir + "/ca.pem;" : ""}
@@ -63,9 +63,9 @@ http {
 }`);
   try {
     write();
-    const runtime = await startNginz(config, "dynamic-upstreams");
+    const runtime = await startNginz(config, "dynamic-upstreams", { CONSUL_PORT: server.port });
     const good = await until(s => s.generation === 1);
-    expect(good.peers[0].address).toBe("127.0.0.1:19002");
+    expect(good.peers[0].address).toBe(`127.0.0.1:${fixturePort(19002)}`);
     mode = "hold";
     const owner = (await until(s => hits === 1 && s.refresh_owner > 0)).refresh_owner;
     await reloadNginz();

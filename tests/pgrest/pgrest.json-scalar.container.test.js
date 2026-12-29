@@ -56,11 +56,11 @@ describe.skipIf(Boolean(fixture.skip))("pgrest scalar JSON with real PostgreSQL"
     const configPath = join(configDir, "nginx.conf");
     const config = readFileSync(`tests/${MODULE}/nginx.json-scalar.conf`, "utf8")
       .replaceAll("host=127.0.0.1 port=15432 dbname=testdb user=postgres",
-        `host=${fixture.host} port=${fixture.port} dbname=${RUN_NAME} user=${RUN_NAME} password=${PG_PASSWORD}`)
+        `host=${fixture.host} port=@PGPORT@ dbname=${RUN_NAME} user=${RUN_NAME} password=${PG_PASSWORD}`)
       .replace("js_import scalar from json_scalar_subrequest.js;",
         `js_import scalar from ${join(process.cwd(), "tests", MODULE, "json_scalar_subrequest.js")};`);
     writeFileSync(configPath, config);
-    await startNginz(configPath, MODULE);
+    await startNginz(configPath, MODULE, { PGPORT: fixture.port });
   }, 30000);
 
   afterAll(async () => {

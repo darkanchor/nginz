@@ -52,12 +52,13 @@ test("one worker coalesces metadata, cancels abandoned reads, and never shares a
       oidc_client_id test-client;
       oidc_client_secret test-secret;
       oidc_cookie_secret 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef;
-      oidc_redirect_uri http://localhost:8888/callback;
+      oidc_redirect_uri http://127.0.0.1:8888/callback;
       ${settings}
       echozn "valid";
     }`;
   }
-  const metadata = provider.issuer + "/.well-known/openid-configuration";
+  const issuer = "https://localhost:@ISSUER_PORT@";
+  const metadata = issuer + "/.well-known/openid-configuration";
   const file = join(dir, "nginx.conf");
   writeFileSync(file, `daemon off;
 worker_processes 1;
@@ -74,8 +75,8 @@ http {
     location /ping { return 200 "pong"; }
     ${location("/untrusted", metadata, "")}
     ${location("/mismatch", metadata.replace("localhost", "127.0.0.1"))}
-    ${location("/cancel", provider.issuer + "/cancel")}
-    ${location("/timeout", provider.issuer + "/timeout", trust + " oidc_metadata_timeout 100ms;")}
+    ${location("/cancel", issuer + "/cancel")}
+    ${location("/timeout", issuer + "/timeout", trust + " oidc_metadata_timeout 100ms;")}
     ${location("/", metadata)}
   }
 }`);
@@ -89,7 +90,7 @@ http {
     return get(callback.pathname + callback.search, undefined, cookie);
   }
   try {
-    await startNginz(file, "oidc");
+    await startNginz(file, "oidc", { ISSUER_PORT: server.port });
     expect((await get("/untrusted")).status).toBe(500);
     expect((await get("/mismatch")).status).toBe(500);
     expect(discovery).toBe(0);

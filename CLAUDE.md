@@ -147,7 +147,7 @@ temporary directories.
 
 Integration tests use Bun and run against a live nginx instance:
 If used wrong, bun test could introduce false positives by itself, use curl to double confirm.
-`bunfig.toml` sets `maxConcurrency = 1` so suites do not race fixed ports (8888 / mock ports).
+`bunfig.toml` sets `maxConcurrency = 1` because suites share one active nginz and dynamically assigned fixture ports per Bun process.
 Prefer `testFetch` / `stableFetch` from `tests/harness.js` (sends `Connection: close`, retries ECONNRESET).
 For njs/subrequest suites that share mock ports, use `prepareMockPorts` before `create*Mock` and
 `teardownModule` in `afterAll` so the next file can re-bind cleanly.
