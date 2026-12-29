@@ -3,7 +3,10 @@ import { docker, localImages, publishedPort } from "../docker.js";
 import { startNginz, stopNginz, cleanupRuntime, TEST_URL } from "../harness.js";
 
 const MODULE = "redis";
-const images = localImages("redis", process.env.REDIS_TEST_IMAGE || "redis:8.6.2-trixie");
+const images = localImages("redis", process.env.REDIS_TEST_IMAGE || {
+  image: "redis:8.6.2-trixie",
+  fallbackContainer: "redis-nginz-test",
+});
 let container;
 
 function redisCli(...args) {

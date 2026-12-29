@@ -24,11 +24,27 @@ export function dockerCommand() {
   throw new Error("Docker is not accessible to the test user:\n" + failures.join("\n"));
 }
 
+function inspect(type, name, field) {
+  const result = spawnSync([...dockerCommand(), type, "inspect", "--format", field, name], {
+    timeout: 5000,
+  });
+  return result.exitCode === 0 ? result.stdout.toString().trim() : null;
+}
+
+// A previously provisioned fixture may use a mirror or an untagged image.
+// Only read its image ID. A fresh container gets its own ports and storage.
+export function resolveImage(reference, lookup = inspect) {
+  const { image, fallbackContainer } = typeof reference === "string" ? { image: reference } : reference;
+  const id = lookup("image", image, "{{.Id}}");
+  if (id || !fallbackContainer) return id;
+  const source = lookup("container", fallbackContainer, "{{.Image}}");
+  return source && lookup("image", source, "{{.Id}}");
+}
+
 // Discover optional local images before registering integration tests. Once
 // setup starts, all Docker, readiness and assertion failures remain failures.
 export function localImages(suite, ...references) {
-  let command;
-  try { command = dockerCommand(); }
+  try { dockerCommand(); }
   catch {
     console.warn(`[${suite}] skipped: Docker is unavailable`);
     return null;
@@ -42,12 +58,14 @@ export function localImages(suite, ...references) {
   }
   const images = [];
   for (const reference of references) {
-    const result = spawnSync([...command, "image", "inspect", "--format", "{{.Id}}", reference]);
-    if (result.exitCode !== 0) {
-      console.warn(`[${suite}] skipped: missing local image ${reference}`);
+    const id = resolveImage(reference);
+    if (!id) {
+      const reason = typeof reference === "string" ? reference :
+        `${reference.image} or a usable image from ${reference.fallbackContainer}`;
+      console.warn(`[${suite}] skipped: missing local image ${reason}`);
       return null;
     }
-    images.push(result.stdout.toString().trim());
+    images.push(id);
   }
   return images;
 }

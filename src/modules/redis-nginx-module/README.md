@@ -347,8 +347,11 @@ bun test tests/redis/redis.test.js
 
 **Container tests** (`redis.container.test.js`) create an isolated Redis server
 from a local image, discover its published loopback port, and remove the
-test container after the run. Set `REDIS_TEST_IMAGE` to select a local mirror.
-Missing Docker access or the selected image produces a visible skip.
+test container after the run. When the default tag is missing, the suite
+looks up the image ID of an existing `redis-nginz-test` container. It never
+connects to that server or mounts its data. Set `REDIS_TEST_IMAGE` to select
+a specific local image. Missing Docker access or an unavailable image
+produces a visible skip.
 
 ```bash
 docker pull redis:8.6.2-trixie

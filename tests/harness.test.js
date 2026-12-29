@@ -1,8 +1,24 @@
 import { expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { resolveImage } from "./docker.js";
 import { cleanupRuntime, ensurePortFree, runtimeDir, startNginz, stopNginz, TEST_URL } from "./harness.js";
 import { reserveRefusedPort } from "./refused-port.js";
+
+test("image discovery can reuse a mirrored fixture image without requiring its original tag", () => {
+  const reference = { image: "redis:8.6.2-trixie", fallbackContainer: "redis-nginz-test" };
+  const entries = new Map([
+    ["container redis-nginz-test {{.Image}}", "sha256:mirror"],
+    ["image sha256:mirror {{.Id}}", "sha256:mirror"],
+  ]);
+  const lookup = (...args) => entries.get(args.join(" ")) ?? null;
+  expect(resolveImage(reference, lookup)).toBe("sha256:mirror");
+  expect(resolveImage("custom/redis:missing", lookup)).toBeNull();
+  entries.delete("image sha256:mirror {{.Id}}");
+  expect(resolveImage(reference, lookup)).toBeNull();
+  entries.set("image redis:8.6.2-trixie {{.Id}}", "sha256:default");
+  expect(resolveImage(reference, lookup)).toBe("sha256:default");
+});
 
 test("a refused endpoint cannot be claimed by another listener", async () => {
   const endpoint = reserveRefusedPort();
@@ -17,14 +33,21 @@ test("a refused endpoint cannot be claimed by another listener", async () => {
 });
 
 test("a busy mock port leaves the existing process and service intact", async () => {
+  // Console output can contain terminal colors or arrive in multiple chunks.
+  const ready = Promise.withResolvers();
   const child = Bun.spawn([process.execPath, "-e", `
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0,
       fetch() { return new Response("still running"); } });
-    console.log(server.port);
-  `], { stdout: "pipe" });
+    process.send(server.port);
+  `], {
+    ipc(port) { ready.resolve(port); },
+    onExit(_, code, signal) {
+      ready.reject(new Error(`Mock server exited before reporting its port (${signal ?? code})`));
+    },
+    timeout: 5000,
+  });
   try {
-    const { value } = await child.stdout.getReader().read();
-    const port = Number(Buffer.from(value).toString());
+    const port = await ready.promise;
     expect(port).toBeGreaterThan(0);
     await expect(ensurePortFree(port, 50)).rejects.toMatchObject({ code: "EADDRINUSE" });
     const res = await fetch(`http://127.0.0.1:${port}/`, { headers: { Connection: "close" } });

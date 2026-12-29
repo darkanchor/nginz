@@ -66,9 +66,11 @@ The suites use local Docker access, with `sudo -n docker` as a fallback.
 Missing optional services or local fixture images produce visible skips.
 A failure after setup begins fails the test.
 
-**Redis** uses a fresh container on a Docker-assigned loopback port. The suite
-removes that container and its anonymous storage during teardown. Set
-`REDIS_TEST_IMAGE` to select a different local Redis image.
+**Redis** uses a fresh container on a Docker-assigned loopback port. If the
+local `redis:8.6.2-trixie` tag is missing, the suite can use the image ID of
+an existing `redis-nginz-test` container, including images from mirrors.
+That container and its data stay untouched. Set `REDIS_TEST_IMAGE` to
+select a specific local image and bypass automatic discovery.
 
 **ACME** runs Pebble and its challenge service in a shared container network
 namespace on a local Docker bridge. HTTP-01 validation reaches the test server
